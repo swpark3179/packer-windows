@@ -1,9 +1,8 @@
 // patch-native.mjs 의 앵커를 못박아 둔다.
 //
 // set-native-version.test.js 와 같은 이유다 — 이 스크립트도 **생성된** 파일을 고치고, 빗나가면
-// 증상이 늦게, 엉뚱한 자리에서 나타난다. 배포 타깃은 특히 그렇다: 낮으면 `pod install` 이
-// "could not find compatible versions for pod GoogleMLKit/BarcodeScanning" 로 죽고, Podfile 만
-// 올리고 앱 타겟을 빼먹으면 빌드는 되는데 15.0~15.4 기기에서 실행 중에 죽는다.
+// 증상이 늦게, 엉뚱한 자리에서 나타난다. 카메라 권한이 특히 그렇다: 빠지면 iOS 는 카메라를 켜는
+// 순간 죽고, 안드로이드는 권한을 묻지도 않고 거절한다.
 
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
@@ -53,7 +52,7 @@ use_frameworks!
 
 def capacitor_pods
   pod 'Capacitor', :path => '../../node_modules/@capacitor/ios'
-  pod 'CapacitorMlkitBarcodeScanning', :path => '../../node_modules/@capacitor-mlkit/barcode-scanning'
+  pod 'CapacitorFilesystem', :path => '../../node_modules/@capacitor/filesystem'
 end
 
 target 'App' do
@@ -149,38 +148,14 @@ const freshIOS = () => ({
   pbxproj: pbxprojWith("15.0", "15.0", "15.0", "15.0"),
 });
 
-test("템플릿의 15.0 을 Podfile 과 Xcode 프로젝트 양쪽에서 올린다", () => {
+test("Podfile 과 Xcode 프로젝트의 배포 타깃은 건드리지 않는다", () => {
+  // 예전에는 ML Kit 이 iOS 15.5 를 요구해서 올렸다. 지금은 템플릿 그대로(15.0) 둔다.
   const project = makeProject(freshIOS());
+  const before = [project.podfile(), project.pbxproj()];
 
   const result = project.run();
   assert.equal(result.status, 0, result.stdout + result.stderr);
-
-  assert.match(project.podfile(), /platform :ios, '15\.5'/);
-  assert.equal(project.pbxproj().match(/IPHONEOS_DEPLOYMENT_TARGET = 15\.5;/g).length, 4);
-  assert.doesNotMatch(project.pbxproj(), /IPHONEOS_DEPLOYMENT_TARGET = 15\.0;/);
-  // 다른 설정은 건드리지 않는다.
-  assert.match(project.pbxproj(), /PRODUCT_BUNDLE_IDENTIFIER = org\.packer\.scanner;/);
-  assert.match(project.podfile(), /pod 'CapacitorMlkitBarcodeScanning'/);
-});
-
-test("이미 더 높은 배포 타깃은 끌어내리지 않는다", () => {
-  const project = makeProject({
-    ...freshIOS(),
-    podfile: podfileWith("16.0"),
-    pbxproj: pbxprojWith("16.0", "16.0"),
-  });
-
-  assert.equal(project.run().status, 0);
-  assert.match(project.podfile(), /platform :ios, '16\.0'/);
-  assert.doesNotMatch(project.pbxproj(), /15\.5/);
-});
-
-test("한 자리만 낮아도 그 자리를 올린다", () => {
-  const project = makeProject({ ...freshIOS(), pbxproj: pbxprojWith("16.0", "15.0") });
-
-  assert.equal(project.run().status, 0);
-  assert.match(project.pbxproj(), /IPHONEOS_DEPLOYMENT_TARGET = 16\.0;/);
-  assert.match(project.pbxproj(), /IPHONEOS_DEPLOYMENT_TARGET = 15\.5;/);
+  assert.deepEqual([project.podfile(), project.pbxproj()], before);
 });
 
 test("Info.plist 에 카메라·파일 공유 키를 넣는다", () => {
@@ -195,16 +170,16 @@ test("Info.plist 에 카메라·파일 공유 키를 넣는다", () => {
   assert.match(plist, /<key>UILaunchStoryboardName<\/key>/);
 });
 
-test("AndroidManifest 에 CAMERA 권한과 ML Kit meta-data 를 넣는다", () => {
+test("AndroidManifest 에 CAMERA 권한을 넣는다", () => {
   const project = makeProject({ manifest: MANIFEST });
 
   assert.equal(project.run().status, 0);
   const manifest = project.manifest();
   assert.match(manifest, /<uses-permission android:name="android\.permission\.CAMERA" \/>/);
-  assert.match(manifest, /com\.google\.mlkit\.vision\.DEPENDENCIES/);
-  assert.match(manifest, /android:value="barcode_ui"/);
-  // meta-data 는 </application> 앞, 즉 application 안에 들어가야 한다.
-  assert.ok(manifest.indexOf("DEPENDENCIES") < manifest.indexOf("</application>"));
+  // 권한 선언은 <application> 밖, manifest 바로 아래에 들어가야 한다.
+  assert.ok(manifest.indexOf("android.permission.CAMERA") < manifest.indexOf("<application"));
+  // ML Kit 모델 meta-data 는 이제 넣지 않는다.
+  assert.doesNotMatch(manifest, /mlkit/);
 });
 
 test("템플릿에 이미 있는 공유용 cache-path 는 그대로 둔다", () => {
@@ -273,8 +248,6 @@ test("--check 는 고치지 않고, 빠진 게 있으면 죽는다", () => {
 
   const result = project.run("--check");
   assert.equal(result.status, 1);
-  assert.match(project.podfile(), /platform :ios, '15\.0'/);
-  assert.match(project.pbxproj(), /IPHONEOS_DEPLOYMENT_TARGET = 15\.0;/);
   assert.doesNotMatch(project.plist(), /NSCameraUsageDescription/);
 
   assert.equal(project.run().status, 0);
@@ -287,18 +260,6 @@ test("SPM 으로 만들어졌으면 죽는다", () => {
   const result = project.run();
   assert.equal(result.status, 1);
   assert.match(result.stdout, /CocoaPods 로 만들어야 한다/);
-});
-
-test("바꿀 자리가 없으면 죽는다", () => {
-  // platform 줄이 빠진 Podfile — 템플릿이 바뀐 상황을 흉내낸다.
-  const project = makeProject({
-    ...freshIOS(),
-    podfile: podfileWith("15.0").replace(/platform :ios, '15\.0'\n/, ""),
-  });
-
-  const result = project.run();
-  assert.equal(result.status, 1);
-  assert.match(result.stdout, /바꿀 자리를 찾지 못했다/);
 });
 
 test("네이티브 프로젝트가 하나도 없으면 안내만 하고 성공한다", () => {

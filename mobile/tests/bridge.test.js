@@ -1,4 +1,4 @@
-// bridge.js 의 저장·보내기를 기기 없이 검증한다.
+// bridge.js 의 카메라·저장·보내기를 기기 없이 검증한다.
 //
 //   npm test
 //
@@ -14,6 +14,7 @@ import assert from "node:assert/strict";
 import { afterEach, describe, it } from "node:test";
 
 import { CHUNK_THRESHOLD } from "../www/export.js";
+import { armorFromBytes, armorText } from "../www/armor.js";
 
 /// `bridge.js` 는 모듈을 한 번만 읽으므로, 가짜 플러그인은 호출 사이에 갈아 끼운다.
 const bridge = await import("../www/bridge.js");
@@ -25,7 +26,7 @@ const bridge = await import("../www/bridge.js");
  *          noFilesystem?: boolean, platform?: string}} options
  */
 function install(options = {}) {
-  const log = { write: [], append: [], deleted: [], shared: [], listeners: [], emit: null };
+  const log = { write: [], append: [], deleted: [], shared: [] };
   let appends = 0;
 
   const Filesystem = {
@@ -57,19 +58,9 @@ function install(options = {}) {
     },
   };
 
-  /// 연속 스캔을 흉내 낸다. `emit` 으로 한 카메라 프레임 몫을 통째로 흘려보낸다.
-  const BarcodeScanner = {
-    async addListener(name, handler) {
-      log.listeners.push(name);
-      if (name === "barcodesScanned") log.emit = (barcodes) => handler({ barcodes });
-      return { remove: async () => {} };
-    },
-  };
-
   const plugins = {};
   if (!options.noFilesystem) plugins.Filesystem = Filesystem;
   if (!options.noShare) plugins.Share = Share;
-  if (!options.noScanner) plugins.BarcodeScanner = BarcodeScanner;
 
   globalThis.Capacitor = { Plugins: plugins, getPlatform: () => options.platform ?? "android" };
   return log;
@@ -271,28 +262,162 @@ describe("platform", () => {
   });
 });
 
-describe("onBarcodes — 한 프레임에 여러 심볼", () => {
-  it("한 번에 들어온 심볼을 하나도 버리지 않는다", async () => {
-    // **PC 의 스트림 모드가 이 계약 위에 서 있다.** 화면에 프레임을 1·2·4장 나란히 세우는 것은
-    // 카메라 프레임이 16:9 라 정사각형 심볼 하나로는 좌우가 노는 것을 쓰는 일인데, 여기서
-    // 첫 심볼만 넘기면 나머지는 그냥 버려진다 — 화면은 멀쩡히 도는데 처리량만 그대로다.
-    const log = install();
-    const seen = [];
-    await bridge.onBarcodes((barcode) => seen.push(barcode.rawValue));
+describe("saveText — armor 를 나눠 받아 쓰기", () => {
+  /// 1 MiB 남짓한 컨테이너. armorText 의 한 조각(384 KiB)보다 커서 여러 번 넘긴다.
+  const CONTAINER = Uint8Array.from({ length: 1_000_003 }, (_, i) => (i * 131 + (i >> 9)) % 256);
 
-    assert.deepEqual(log.listeners, ["barcodesScanned"]);
-    log.emit([{ rawValue: "A" }, { rawValue: "B" }, { rawValue: "C" }, { rawValue: "D" }]);
-    assert.deepEqual(seen, ["A", "B", "C", "D"]);
+  it("거대한 문자열 없이 써도 결과는 armorFromBytes 와 같다", async () => {
+    const log = install();
+    const source = armorText(CONTAINER);
+    await bridge.saveText("big.txt", source);
+
+    const rebuilt = log.write[0].data + log.append.map((call) => call.data).join("");
+    assert.equal(rebuilt, await armorFromBytes(CONTAINER));
+    assert.ok(log.append.length >= 2, "조각으로 나눠 넘겨야 한다");
   });
 
-  it("심볼이 없는 프레임은 아무 일도 일으키지 않는다", async () => {
-    const log = install();
-    let calls = 0;
-    await bridge.onBarcodes(() => (calls += 1));
+  it("진행률의 총량은 armor 글자 수다", async () => {
+    install();
+    const source = armorText(CONTAINER);
+    const ticks = [];
+    await bridge.saveText("big.txt", source, (done, total) => ticks.push([done, total]));
+    assert.deepEqual(ticks.at(-1), [source.length, source.length]);
+  });
 
-    log.emit([]);
-    log.emit(undefined);
-    assert.equal(calls, 0);
+  it("작은 결과는 한 번에 쓴다", async () => {
+    const log = install();
+    const small = CONTAINER.subarray(0, 900);
+    await bridge.saveText("small.txt", armorText(small));
+    assert.equal(log.write.length, 1);
+    assert.equal(log.append.length, 0);
+    assert.equal(log.write[0].data, await armorFromBytes(small));
+  });
+});
+
+// ---------------------------------------------------------------- 카메라
+
+describe("카메라 — getUserMedia", () => {
+  /// 가짜 navigator 를 심는다. Node 의 `navigator` 는 덮어쓸 수 있는 속성이다.
+  function fakeNavigator({ error = null, permission = "prompt", noMedia = false } = {}) {
+    const calls = [];
+    const stopped = [];
+    const stream = {
+      getTracks: () => [{ stop: () => stopped.push("video") }],
+    };
+    const nav = {
+      permissions: {
+        query: async (given) => {
+          calls.push(["permissions", given]);
+          if (permission === "throw") throw new TypeError("camera 를 모른다");
+          return { state: permission };
+        },
+      },
+    };
+    if (!noMedia) {
+      nav.mediaDevices = {
+        getUserMedia: async (given) => {
+          calls.push(["getUserMedia", given]);
+          if (error) throw Object.assign(new Error(error), { name: error });
+          return stream;
+        },
+      };
+    }
+    Object.defineProperty(globalThis, "navigator", { value: nav, configurable: true, writable: true });
+    return { calls, stopped, stream };
+  }
+
+  const original = Object.getOwnPropertyDescriptor(globalThis, "navigator");
+  afterEach(() => {
+    if (original) Object.defineProperty(globalThis, "navigator", original);
+  });
+
+  function fakeVideo({ failPlay = false } = {}) {
+    const attrs = {};
+    return {
+      attrs,
+      played: 0,
+      paused: 0,
+      srcObject: null,
+      setAttribute(name, value) {
+        attrs[name] = value;
+      },
+      async play() {
+        this.played += 1;
+        if (failPlay) throw Object.assign(new Error("play"), { name: "NotAllowedError" });
+      },
+      pause() {
+        this.paused += 1;
+      },
+    };
+  }
+
+  it("뒤 카메라를 1080p 로 바라고, video 에 제자리 재생으로 잇는다", async () => {
+    const nav = fakeNavigator();
+    const video = fakeVideo();
+    const stream = await bridge.openCamera(video);
+
+    assert.equal(stream, nav.stream);
+    const [, constraints] = nav.calls.find(([name]) => name === "getUserMedia");
+    assert.equal(constraints.audio, false);
+    assert.deepEqual(constraints.video.facingMode, { ideal: "environment" });
+    assert.deepEqual(constraints.video.width, { ideal: 1920 });
+    assert.deepEqual(constraints.video.height, { ideal: 1080 });
+    // iOS 는 셋 다 있어야 전체 화면으로 튀어나가지 않는다.
+    assert.equal(video.muted, true);
+    assert.equal(video.playsInline, true);
+    assert.equal(video.attrs.playsinline, "");
+    assert.equal(video.srcObject, nav.stream);
+    assert.equal(video.played, 1);
+  });
+
+  it("닫으면 트랙을 멈추고 video 를 비운다", async () => {
+    const nav = fakeNavigator();
+    const video = fakeVideo();
+    const stream = await bridge.openCamera(video);
+    bridge.closeCamera(video, stream);
+    assert.deepEqual(nav.stopped, ["video"]);
+    assert.equal(video.srcObject, null);
+    // 두 번 닫아도 된다.
+    bridge.closeCamera(video, null);
+  });
+
+  it("재생을 못 하면 카메라를 놓고 오류를 올린다", async () => {
+    const nav = fakeNavigator();
+    await assert.rejects(bridge.openCamera(fakeVideo({ failPlay: true })), /play/);
+    assert.deepEqual(nav.stopped, ["video"], "켜 둔 카메라를 놓아야 한다");
+  });
+
+  it("오류의 이름으로 할 말을 고른다", async () => {
+    for (const [name, kind] of [
+      ["NotAllowedError", "denied"],
+      ["SecurityError", "denied"],
+      ["NotFoundError", "missing"],
+      ["OverconstrainedError", "missing"],
+      ["NotReadableError", "busy"],
+      ["TypeError", "other"],
+    ]) {
+      fakeNavigator({ error: name });
+      const error = await bridge.openCamera(fakeVideo()).catch((e) => e);
+      assert.equal(bridge.cameraErrorKind(error), kind, name);
+    }
+    assert.equal(bridge.cameraErrorKind(null), "other");
+  });
+
+  it("getUserMedia 가 없으면 카메라가 없다고 말한다", async () => {
+    fakeNavigator({ noMedia: true });
+    assert.equal(bridge.hasCamera(), false);
+    await assert.rejects(bridge.openCamera(fakeVideo()), /카메라를 쓸 수 없습니다/);
+  });
+
+  it("권한은 묻지 않고 본다 — 모르면 unknown", async () => {
+    fakeNavigator({ permission: "granted" });
+    assert.equal(await bridge.cameraPermission(), "granted");
+    fakeNavigator({ permission: "denied" });
+    assert.equal(await bridge.cameraPermission(), "denied");
+    fakeNavigator({ permission: "throw" });
+    assert.equal(await bridge.cameraPermission(), "unknown");
+    fakeNavigator({ permission: "weird" });
+    assert.equal(await bridge.cameraPermission(), "unknown");
   });
 });
 

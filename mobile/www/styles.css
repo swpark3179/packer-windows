@@ -1,4 +1,4 @@
-/* Packer 조각 모으기 — 화면.
+/* Packer 화면 코드 받기 — 화면.
  *
  * 글꼴은 싣지 않는다. 데스크톱 앱은 Noto Sans KR 을 직접 담지만(4MB), 안드로이드와 iOS 는
  * 한국어 글꼴을 이미 갖고 있다.
@@ -18,21 +18,11 @@
   color-scheme: dark;
 }
 
-/* ------------------------------------------------------------------ 투명 규칙
- *
- * 이 블록이 이 파일에서 가장 중요하다. 스캔 중에는 카메라 미리보기가 **웹뷰 뒤에** 네이티브로
- * 그려지므로, 웹뷰가 조금이라도 불투명하면 화면이 그냥 검게 보인다 — "플러그인이 안 된다" 로
- * 오해하기 쉬운 증상이 사실은 여기서 나온다.
- *
- * 그래서 배경색을 `body` 에 두지 않는다. CSS 규격상 루트 요소의 배경이 투명하면 `body` 의
- * 배경이 **캔버스로 전파**되고, 캔버스 칠하기는 `visibility: hidden` 의 영향을 받지 않는다.
- * 즉 `body { background: ... }` 로 두면 플러그인이 body 를 감춰도 배경은 그대로 남아 카메라를
- * 덮는다. 배경은 반드시 안쪽 래퍼(`[data-pk="app"]`)가 들고 있어야 한다.
- */
+/* 배경은 바깥 래퍼가 든다. 스캔 중에는 카메라 미리보기(`scan-video`)가 래퍼 안에서 화면을 채운다. */
 html,
 body {
   margin: 0;
-  background: transparent;
+  background: var(--bg);
 }
 
 .app {
@@ -45,19 +35,8 @@ body {
   -webkit-text-size-adjust: 100%;
 }
 
-/* 스캔 중에는 래퍼도 투명해야 한다. */
 .app[data-state="scanning"] {
-  background: transparent;
-}
-
-/* 플러그인이 스캔을 시작하면 `<body>` 에 이 클래스를 붙인다. 오버레이만 되살린다
- * (`visibility` 는 상속되므로 자손에서 되돌릴 수 있다). */
-body.barcode-scanner-active {
-  visibility: hidden;
-}
-
-body.barcode-scanner-active [data-pk="scan-overlay"] {
-  visibility: visible;
+  background: #000;
 }
 
 /* ------------------------------------------------------------------ 화면 전환 */
@@ -235,16 +214,15 @@ code {
 
 /* ------------------------------------------------------------------ 진행 막대
  *
- * 데스크톱 `src/styles.css` 의 진행 막대를 옮겨 왔다. 스캔 오버레이가 아니라 **결과 화면에만**
- * 둔다 — 위의 투명 규칙 때문에 카메라 위에 판을 하나 더 까는 것은 값이 비싸고, 스캔 진행은
- * 칩과 `n / N` 이 이미 더 많은 것을 말해 준다.
+ * 데스크톱 `src/styles.css` 의 진행 막대를 옮겨 왔다. 결과 화면의 저장·풀기 진행과, 스캔 화면의
+ * "지금 받는 묶음" 진행이 같은 컴포넌트를 쓴다.
  */
 
 .progress {
   margin: 18px 0 0;
 }
 
-/* 스캔 오버레이 위에서는 카메라를 덮지 않도록 자기 판만 깐다 (위의 투명 규칙 참고). */
+/* 스캔 화면에서는 카메라를 덮지 않도록 자기 판만 깐다. */
 .scan-bar {
   margin: 0;
   padding: 12px 14px;
@@ -256,8 +234,6 @@ code {
   background: var(--panel);
   border: 1px solid var(--line);
   overflow: hidden;
-  /* 두 층을 겹쳐 그린다 (아래 .progress-lead). */
-  position: relative;
 }
 
 .progress-fill {
@@ -266,27 +242,6 @@ code {
   border-radius: 999px;
   background: linear-gradient(90deg, var(--accent), #2f6fd6);
   transition: width 120ms linear;
-  /* 위치를 준 형제(.progress-lead)보다 **뒤에** 놓여야 위에 그려진다. 문서 순서상 뒤에
-   * 있으므로, 이 줄 하나로 옅은 층이 진짜 진행을 덮지 않는다. */
-  position: relative;
-}
-
-/* 스트림 모드의 옅은 층 — **받은 프레임**이다.
- *
- * LT 부호의 복원은 마지막에 한꺼번에 일어난다. 그동안 앞의 층은 서 있지만 이 층은 계속
- * 자라므로, "멈춘 것처럼 보이는" 구간에서 유일하게 움직이는 표시다. 어림이라서(필요한 양을
- * 넉넉히 잡는다) 진짜 진행과 같은 색을 쓰지 않는다. */
-.progress-lead {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  left: 0;
-  width: 0;
-  border-radius: 999px;
-  /* --accent(#5b9cff)를 옅게. `color-mix` 를 쓰지 않는다 — 오래된 안드로이드 웹뷰에서는
-   * 선언 전체가 버려져 층이 통째로 보이지 않는다. */
-  background: rgba(91, 156, 255, 0.32);
-  transition: width 220ms linear;
 }
 
 /* 총량을 아직 모르는 구간에서는 막대를 훑어 지나가게 한다. */
@@ -316,8 +271,7 @@ code {
 /* 움직임을 줄여 달라고 한 사람에게는 흐르지 않는 막대를 준다. 데스크톱에는 없는 규칙인데,
    폰은 화면이 가까워 훑고 지나가는 그라디언트가 더 거슬린다. */
 @media (prefers-reduced-motion: reduce) {
-  .progress-fill,
-  .progress-lead {
+  .progress-fill {
     transition: none;
   }
   .progress-fill[data-indeterminate="true"] {
@@ -337,7 +291,7 @@ code {
   white-space: nowrap;
 }
 
-/* 라벨 아래 한 줄 더 — 속도·남은 시간, 혹은 왜 프레임이 안 들어오는지.
+/* 라벨 아래 한 줄 더 — 남은 시간, 혹은 왜 진행이 없는지.
  * 이쪽은 문장이 될 수 있어서 줄바꿈을 막지 않는다. */
 .progress-note {
   margin: 4px 0 0;
@@ -377,11 +331,29 @@ code {
 /* ------------------------------------------------------------------ 스캔 오버레이 */
 
 .scan {
+  position: relative;
   flex-direction: column;
   gap: 14px;
   min-height: 100dvh;
   box-sizing: border-box;
   padding: calc(env(safe-area-inset-top) + 14px) 16px calc(env(safe-area-inset-bottom) + 16px);
+}
+
+/* 카메라 미리보기. 화면을 가득 채우고 나머지는 그 위에 판을 깔아 얹는다. 잘려 보이는 가장자리도
+ * 디코더는 다 본다 — 프레임 전체를 넘기므로 미리보기의 자르기는 겨냥에만 영향을 준다. */
+.scan-video {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  z-index: 0;
+  background: #000;
+}
+
+.scan > :not(.scan-video) {
+  position: relative;
+  z-index: 1;
 }
 
 /* 카메라 위 글자는 배경 없이는 읽히지 않는다. 화면 전체를 덮지 않도록 요소마다 판을 깐다. */
@@ -440,13 +412,32 @@ code {
   color: var(--got);
 }
 
-/* 가운데를 비워 카메라가 보이게 하고, 겨냥할 자리만 표시한다. */
-.reticle {
+/* 지금 받고 있는 묶음. */
+.chip[data-active="true"] {
+  border-color: var(--accent);
+  color: var(--text);
+}
+
+/* 가운데를 비워 카메라가 보이게 하고, 겨냥할 자리만 표시한다. 화면 코드는 정사각형이라 안내도
+ * 정사각형이다 — 코드가 이 네모를 꽉 채우면 타일 하나에 카메라 픽셀이 가장 많이 들어간다. */
+.reticle-zone {
   flex: 1;
-  min-height: 120px;
-  margin: 2px 6px;
-  border: 2px dashed rgba(238, 241, 246, 0.35);
-  border-radius: 16px;
+  display: grid;
+  place-items: center;
+  min-height: 160px;
+}
+
+.reticle {
+  width: min(86vw, 100%);
+  max-height: 100%;
+  aspect-ratio: 1;
+  border: 2px dashed rgba(238, 241, 246, 0.8);
+  border-radius: 14px;
+  box-sizing: border-box;
+  /* 카메라 화면은 색이 어지럽다. 어두운 테두리를 한 겹 둘러야 점선이 묻히지 않는다. */
+  box-shadow:
+    0 0 0 2px rgba(0, 0, 0, 0.55),
+    inset 0 0 0 2px rgba(0, 0, 0, 0.55);
 }
 
 .status {

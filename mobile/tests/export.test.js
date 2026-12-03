@@ -2,7 +2,7 @@
 //
 //   npm test
 //
-// **의존성이 없어서 `npm install` 없이도 돌아간다** — `collector.test.js` 와 같은 성질이다.
+// **의존성이 없어서 `npm install` 없이도 돌아간다.**
 // `export.js` 는 DOM 도 Capacitor 도 시계도 모르므로 여기서 전부 확인된다.
 
 import assert from "node:assert/strict";
@@ -21,8 +21,10 @@ import {
   safeFolderPath,
   shouldChunk,
   stamp,
+  textSource,
   uniqueName,
 } from "../www/export.js";
+import { armorLength } from "../www/armor.js";
 
 /// 테스트가 시계에 흔들리지 않도록 고정한다.
 const FIXED = new Date(2026, 8, 6, 14, 15, 30);
@@ -189,18 +191,22 @@ describe("shouldChunk", () => {
   /**
    * **가드 테스트.**
    *
-   * `qr.rs` 의 조각 상한은 128장이고, 조각 하나에 들어가는 armor 본문이 실측 약 1,430자라
-   * 합친 텍스트는 최대 약 183,000자다. 그 크기는 나눠 쓰기 경로를 **탄다** — 브리지 한 번에
-   * 넘기기에 크고, 실제로 몇 초가 걸린다.
-   *
-   * 반대로 예전 상한(16장 ≈ 46,000자)에서는 밀리초라 막대를 띄우는 것이 거짓말이었다. 두
-   * 경계를 함께 못박아 둔다. 상한을 다시 움직이면 여기가 먼저 깨져서, 막대를 띄우는 것이
-   * 여전히 정직한지 다시 보게 한다.
+   * 폰이 저장하는 텍스트는 받은 컨테이너를 armor 로 감싼 것이다 (`armor.js`). 수십 KB 짜리 결과는
+   * 한 번에 써서 밀리초에 끝난다 — 거기에 막대를 띄우면 거짓말이다. 반대로 묶음 하나(6 MiB)만
+   * 돼도 텍스트가 8 MiB 를 넘어 브리지 한 번에 넘기기에 크다. 두 경계를 함께 못박아 둔다.
    */
-  it("옛 상한(16장)에서는 막대가 뜰 일이 없고, 지금 상한(128장)에서는 뜬다", () => {
-    const joined = (pieces, perPiece) => "x".repeat(pieces * perPiece + 2 * 32 + 2);
-    assert.equal(shouldChunk(joined(16, 2_920)), false, "밀리초짜리 작업에 막대는 거짓말이다");
-    assert.equal(shouldChunk(joined(128, 1_430)), true, "이 크기는 실제로 몇 초가 걸린다");
+  it("작은 결과는 한 번에 쓰고, 묶음 하나 크기부터는 나눠 쓴다", () => {
+    assert.ok(armorLength(64 * 1024) < CHUNK_THRESHOLD, "밀리초짜리 작업에 막대는 거짓말이다");
+    assert.ok(armorLength(6 * 1024 * 1024) >= CHUNK_THRESHOLD, "이 크기는 실제로 몇 초가 걸린다");
+  });
+});
+
+describe("textSource", () => {
+  it("나눠 내놓은 것을 이으면 원문과 같다", () => {
+    const text = "가".repeat(CHUNK_CHARS * 2 + 5);
+    const source = textSource(text);
+    assert.equal(source.length, text.length);
+    assert.equal([...source.chunks()].join(""), text);
   });
 });
 

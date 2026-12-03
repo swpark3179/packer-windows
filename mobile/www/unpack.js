@@ -14,7 +14,7 @@
 // 골든 픽스처(`tests/fixtures/unpack-container.json`)를 양쪽 테스트가 함께 붙잡는다
 // (`src-tauri/tests/unpack_format.rs` · `tests/unpack.test.js`).
 //
-// `collector.js` 와 같은 규율: **DOM 도 Capacitor 도 모른다.** 파일을 쓰는 일은 호출자가 넘긴
+// `segments.js` 와 같은 규율: **DOM 도 Capacitor 도 모른다.** 파일을 쓰는 일은 호출자가 넘긴
 // `sink` 가 한다 — 앱에서는 `bridge.js` 의 Filesystem 싱크, 테스트에서는 메모리 싱크다. 그래서
 // 기기 없이 `node --test` 로 전부 검증된다.
 //
@@ -70,9 +70,9 @@ for (const [index, ch] of [..."ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvw
 /**
  * armor 텍스트에서 컨테이너 바이트를 꺼낸다.
  *
- * 폰이 쥐고 있는 텍스트는 언제나 `collector.js` 가 합친 한 줄짜리라 순서 표시가 없다. 그래서
- * 본문에는 Base64 글자와 공백만 허용한다 — 데스크톱의 `ArmorReader` 보다 좁지만, 이 앱이 만든
- * 텍스트는 모두 통과한다.
+ * 이 앱이 만드는 armor 는 언제나 한 줄짜리라(`armor.js`) 순서 표시가 없다. 그래서 본문에는
+ * Base64 글자와 공백만 허용한다 — 데스크톱의 `ArmorReader` 보다 좁지만, 이 앱이 만든 텍스트는
+ * 모두 통과한다.
  */
 export function bytesFromArmor(text) {
   if (typeof text !== "string") throw new UnpackError("NotContainer");
@@ -507,7 +507,7 @@ export const WRITE_BYTES = (CHUNK_CHARS / 4) * 3;
  *          onPhase?: (phase: "key" | "unpack") => void,
  *          onProgress?: (done: number, total: number) => void,
  *          pause?: () => Promise<void>}} options
- *   `source` 는 armor 텍스트나, 스트림 모드가 복원한 컨테이너 바이트 그대로다.
+ *   `source` 는 armor 텍스트나, 화면 코드로 받은 컨테이너 바이트 그대로다.
  * @returns {Promise<{fileCount: number, dirCount: number, totalBytes: number,
  *                    skipped: string[], hashMismatch: string[]}>}
  */

@@ -6,7 +6,7 @@
 // Rust 가 만든 골든 벡터(`tests/fixtures/unpack-container.json` 의 `kdf`)와 RFC 9106 의 시험
 // 벡터가 함께 붙잡는다 (`tests/argon2.test.js`).
 //
-// `collector.js` 와 같은 규율: **의존성이 없다.** DOM 도, Capacitor 도 모른다.
+// `segments.js` 와 같은 규율: **의존성이 없다.** DOM 도, Capacitor 도 모른다.
 //
 // 왜 직접 짰나: WebCrypto 에는 Argon2 가 없고, 이 앱은 번들러가 없어서 npm 패키지를 그대로
 // 불러올 수 없다. 대신 이 파일은 한 가지 쓰임(Argon2id, 비밀값·연관 데이터 선택)에만 맞춰

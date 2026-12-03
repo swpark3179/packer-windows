@@ -541,7 +541,7 @@ body[data-busy="true"] {
     background: var(--error-bg);
   }
 
-  /* .qr-frame 은 여기서 손대지 않는다 — 색을 반전한 QR 은 휴대폰 카메라가 읽지 못한다. */
+  /* .qr-frame 과 .cimbar-stage 는 여기서 손대지 않는다 — 판의 색이 바뀌면 휴대폰이 코드를 못 읽는다. */
 }
 
 /* ---------------------------------------------------------------- 안쪽 탭
@@ -663,156 +663,200 @@ body[data-busy="true"] {
   background: var(--border);
 }
 
-/* ---------------------------------------------------------------- 결과 QR */
+/* ---------------------------------------------------------------- 휴대폰으로 보내기 */
 
-.qr {
+.cimbar {
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
-.qr-stream {
-  display: flex;
-  flex-direction: column;
-  align-items: flex-start;
-  gap: 6px;
-}
-
-/* 스트림 전용 속도 조절. 조각 모드의 것은 .qr-nav 안에 있어 이 모드에서는 뜨지 않는다. */
-.qr-stream-tune {
-  display: flex;
-  align-items: center;
-  gap: 14px;
-  flex-wrap: wrap;
-}
-
-.qr-fast {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text-dim);
-  cursor: pointer;
-}
-
-.qr-fast input[type="checkbox"] {
-  margin: 0;
-}
-
-/* 한 화면에 띄울 QR 수. 라디오로 두는 것은 셋 중 하나라는 사실이 그대로 보이기 때문이다 —
- * 셀렉트로 접으면 2장이 기본이라는 것도, 4장이 있다는 것도 열어 봐야 안다. */
-.qr-tiles {
+.cimbar-controls {
   display: flex;
   align-items: center;
   gap: 10px;
-  margin: 0;
-  padding: 0;
-  border: 0;
+  flex-wrap: wrap;
 }
 
-.qr-tile-choice {
+.cimbar-fps {
   display: flex;
   align-items: center;
-  gap: 5px;
+  gap: 6px;
   font-size: 12px;
   color: var(--text-dim);
-  cursor: pointer;
 }
 
-.qr-tile-choice input[type="radio"] {
-  margin: 0;
+.cimbar-fps .input {
+  width: auto;
+  padding: 5px 8px;
+  font-size: 13px;
 }
 
-/* 타일 판. 열 수는 main.js 가 data-cols 로 적어 준다 — 배율 계산이 같은 수를 쓰기 때문에,
- * 여기서 따로 정하면 두 값이 어긋나 타일이 잘린다.
+/* "한 바퀴 약 1시간 4분" 까지 늘어나도 옆의 버튼이 밀리지 않을 폭. */
+.cimbar-eta {
+  min-width: 9em;
+  font-size: 12px;
+  color: var(--text-dim);
+}
+
+/* 코드 판. 테마와 상관없이 **검은 바탕**이다.
  *
- * gap 은 main.js 의 QR_TILE_GAP_PX 와 같아야 한다. 타일 사이가 벌어져 있어야 폰의 디코더가
- * 두 심볼의 파인더 패턴을 헷갈리지 않는다 (그림마다 4모듈 여백이 이미 구워져 있지만, 그건
- * 심볼 하나가 규격을 지키는 최소치일 뿐이다). */
-.qr-tile-grid {
-  display: grid;
-  gap: 12px;
-  justify-content: start;
+ * cimbar 코드는 검은 바탕 위에 색 타일을 그리고, 네 귀의 표지(흰 사각형)가 검은 테두리 안에 서야
+ * 휴대폰이 코드를 찾는다. 판을 테마 색으로 칠하면 밝은 테마에서 표지의 바깥 테두리가 바탕에 묻힌다.
+ * 그래서 이 판만은 테마 변수를 쓰지 않고, 어두운 테마·고대비 모드에서도 건드리지 않는다.
+ *
+ * 패딩은 코드 둘레의 여백이다. 휴대폰 화면에서 코드의 가장자리가 화면 끝에 붙으면 잘 못 찾는다. */
+.cimbar-stage {
+  position: relative;
+  align-self: flex-start;
+  width: min(100%, 560px);
+  aspect-ratio: 1;
+  padding: 20px;
+  background: #000;
+  border-radius: var(--radius-sm);
+  display: flex;
+  align-items: center;
+  justify-content: center;
 }
 
-.qr-tile-grid[data-cols="1"] {
-  grid-template-columns: max-content;
+/* 캔버스의 실제 크기(1040×1040)는 워커가 정한다. 화면에서는 판에 맞춰 줄이기만 한다 — cimbar 는
+ * 축소와 흐림에 강해서(E2E 가 700px 로 줄여도 풀린다) QR 처럼 정수 배율을 고집할 필요가 없다. */
+.cimbar-canvas {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
 }
 
-.qr-tile-grid[data-cols="2"] {
-  grid-template-columns: repeat(2, max-content);
+.cimbar-placeholder {
+  margin: 0;
+  padding: 0 24px;
+  text-align: center;
+  font-size: 13px;
+  color: #b8bec7;
 }
 
-/* 놓친 장 부르기. 입력칸이 번호 목록("3, 7, 12~15")을 그대로 받는다. */
-.qr-jump {
+.cimbar-status {
+  margin: 0;
+  min-height: 1.6em;
+  font-size: 13px;
+  color: var(--text);
+}
+
+.cimbar-nav {
   display: flex;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  margin-top: 2px;
 }
 
-.qr-jump .input {
+/* "묶음 12 / 22 · 남은 묶음 3/5" 는 넘길 때마다 바뀐다. 폭을 잡아 두지 않으면 자릿수가 늘어나는
+ * 순간 '다음 묶음' 버튼이 커서 아래에서 옆으로 밀린다. */
+.cimbar-index {
+  min-width: 11em;
+  text-align: center;
+  font-size: 13px;
+  color: var(--text-dim);
+}
+
+.cimbar-auto {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-dim);
+  cursor: pointer;
+}
+
+.cimbar-auto input[type="checkbox"] {
+  margin: 0;
+}
+
+/* 남은 묶음만. 입력칸이 번호 목록("2, 5~7")을 그대로 받는다. */
+.cimbar-only {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.cimbar-only .input {
   flex: 0 1 320px;
   font-size: 13px;
   padding: 7px 10px;
 }
 
-/* 부르기 칸이 지금 무엇을 하고 있는지. 바로 아래의 안내(.qr-note)와 달리 **상태**라서 덜
- * 튀게 두고, 할 말이 없을 때는 자리도 차지하지 않는다. */
-.qr-jump-note {
-  color: var(--text-dim);
+.cimbar-note {
+  margin: 0;
+  font-size: 12px;
+  color: var(--accent);
+  /* 여러 줄 안내(크기 / 나눈 묶음 / 남은 묶음 넣는 법)를 줄바꿈 그대로 보여 준다. */
+  white-space: pre-line;
 }
 
-.qr-jump-note:empty {
-  display: none;
+.cimbar[data-state="error"] .cimbar-note {
+  color: var(--error);
 }
 
-.qr-nav {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  flex-wrap: wrap;
-}
-
-/* 넘김 속도. 자동 넘김이 도는 중에 바꿔도 다음 장부터 바로 먹는다. */
-.qr-speed {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-
-.qr-speed input[type="range"] {
-  width: 96px;
-}
-
-.qr-speed-label {
-  /* "1500ms" 까지 늘어나도 옆의 버튼이 밀리지 않을 폭. */
-  min-width: 4em;
+.cimbar-hint {
+  margin: 0;
   font-size: 12px;
   color: var(--text-dim);
 }
 
-/* 화면에는 두지 않고 스크린 리더에만 읽히는 이름. */
-.sr-only {
-  position: absolute;
-  width: 1px;
-  height: 1px;
-  margin: -1px;
-  padding: 0;
-  overflow: hidden;
-  clip-path: inset(50%);
-  white-space: nowrap;
+.cimbar-hint:empty {
+  display: none;
 }
 
-/* "3 / 128" 은 장을 넘길 때마다 바뀐다. 폭을 고정하지 않으면 자릿수가 늘어나는 순간 '다음'
- * 버튼이 커서 아래에서 옆으로 밀린다 — 연속으로 눌러야 하는 버튼에서는 치명적이다.
- * 조각 상한이 128장이라 양쪽 세 자리("128 / 128")까지 들어가야 한다. */
-.qr-index {
-  min-width: 6em;
-  text-align: center;
-  font-size: 13px;
-  color: var(--text-dim);
+/* 전체 화면. 창 API 가 창을 모니터 가득 키우고, 여기서는 이 구역을 창 가득 펼쳐 코드를 키운다.
+ * 조작 줄(시작·속도·묶음 넘기기)과 진행 줄은 남기고, 긴 안내는 감춘다. */
+.cimbar[data-fullscreen="true"] {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  padding: 16px;
+  gap: 10px;
+  align-items: center;
+  background: #000;
+  color: #e6e8eb;
+}
+
+.cimbar[data-fullscreen="true"] .output-head {
+  width: 100%;
+}
+
+.cimbar[data-fullscreen="true"] .field-label,
+.cimbar[data-fullscreen="true"] .cimbar-status,
+.cimbar[data-fullscreen="true"] .cimbar-index,
+.cimbar[data-fullscreen="true"] .cimbar-eta,
+.cimbar[data-fullscreen="true"] .cimbar-fps,
+.cimbar[data-fullscreen="true"] .cimbar-auto {
+  color: #c9ced6;
+}
+
+.cimbar[data-fullscreen="true"] .cimbar-stage {
+  align-self: center;
+  /* 조작 줄 두 개(위 머리줄, 아래 진행·넘기기)를 뺀 높이 안에서 정사각형으로 가장 크게. */
+  width: min(100%, calc(100vh - 150px));
+  padding: 12px;
+  border-radius: 0;
+}
+
+.cimbar[data-fullscreen="true"] .cimbar-only,
+.cimbar[data-fullscreen="true"] .cimbar-only-note,
+.cimbar[data-fullscreen="true"] .cimbar-note,
+.cimbar[data-fullscreen="true"] .cimbar-hint,
+.cimbar[data-fullscreen="true"] .qr {
+  display: none;
+}
+
+/* ---------------------------------------------------------------- QR 한 장 */
+
+.qr {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
 }
 
 /* QR 판은 어두운 테마에서도 반드시 흰 바탕 위 검은 모듈이어야 한다.
@@ -821,8 +865,7 @@ body[data-busy="true"] {
  * 변수를 쓰지 않고 흰색을 못박고, 위의 어두운 테마 블록에서도 건드리지 않는다.
  *
  * 패딩은 여백(quiet zone)을 눈에 보이게 넓혀 주는 장식일 뿐이다. 규격이 요구하는 4모듈 여백은
- * PNG 안에 이미 들어 있다 — 패딩은 12px 고정인데 모듈은 3~10px 로 변해서 이것만으로는 4모듈을
- * 채우지 못하고, 화면을 캡처해 잘라내는 순간 함께 사라진다. */
+ * PNG 안에 이미 들어 있다. */
 .qr-frame {
   align-self: flex-start;
   padding: 12px;
@@ -843,32 +886,27 @@ body[data-busy="true"] {
   image-rendering: pixelated;
 }
 
-/* 그림 없이 빈 흰 판만 남으면 고장처럼 보인다. */
-.qr[data-state="toobig"] .qr-frame {
-  display: none;
-}
-
-/* 스트림이 도는 동안 조각 모드의 그림판은 비어 있다. 두 판이 자리를 나눠 쓰지 않기 때문인데
- * (배율 계산이 서로를 덮어쓰지 않게 갈라 두었다), 그러면 빈 판이 타일 위에 하나 남는다. */
-.qr[data-state="stream"] .qr-frame:not(.qr-stream-frame) {
-  display: none;
-}
-
 .qr-note {
   margin: 0;
   font-size: 12px;
   color: var(--accent);
-  /* 여러 줄 안내(나눈 장수 / 이어 붙이는 방법 / 순서 확인)를 줄바꿈 그대로 보여 준다. */
   white-space: pre-line;
 }
 
-/* 실패가 아니라 그냥 안 되는 경우다. 경고색을 쓰면 바로 위의 성공 표시와 서로 어긋난다. */
-.qr[data-state="toobig"] .qr-note {
-  color: var(--text-dim);
+/* 화면에는 두지 않고 스크린 리더에만 읽히는 이름. */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  margin: -1px;
+  padding: 0;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
-/* 고대비 모드는 배경색을 강제로 바꾼다. QR 판이 검은 바탕이 되면 그 자리에서 못 읽는 그림이
- * 된다. 이 판만 강제 색 적용에서 빼낸다. */
+/* 고대비 모드는 배경색을 강제로 바꾼다. 코드 판이나 QR 판의 색이 바뀌면 그 자리에서 못 읽는
+ * 그림이 된다. 두 판만 강제 색 적용에서 빼낸다. */
 @media (forced-colors: active) {
   .qr-frame {
     forced-color-adjust: none;
@@ -876,8 +914,14 @@ body[data-busy="true"] {
     border-color: #000;
   }
 
-  .qr-image {
+  .qr-image,
+  .cimbar-stage,
+  .cimbar-canvas {
     forced-color-adjust: none;
+  }
+
+  .cimbar-stage {
+    background: #000;
   }
 }
 

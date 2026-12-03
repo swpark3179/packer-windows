@@ -1,6 +1,6 @@
 //! 모바일 앱의 **'풀어서 저장'** 이 읽는 컨테이너 형식의 계약 테스트.
 //!
-//! `stream_format.rs` 와 같은 정신이다. 묶는 쪽은 Rust(`container.rs` · `archive.rs` ·
+//! `cimbar_format.rs` 와 같은 정신이다. 묶는 쪽은 Rust(`container.rs` · `archive.rs` ·
 //! `crypto.rs`), 푸는 쪽은 자바스크립트(`mobile/www/unpack.js` · `argon2.js`)에 있고, 둘은
 //! **비트 단위로 같아야 한다.** Argon2 가 한 비트만 달라도 맞는 암호가 "키가 틀렸다" 로 나오고,
 //! bincode 를 한 칸만 잘못 읽어도 멀쩡한 컨테이너가 "손상되었다" 로 나온다 — 어느 쪽이든 폰

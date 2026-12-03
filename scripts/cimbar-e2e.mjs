@@ -1,0 +1,199 @@
+// cimbar E2E — 실제 WASM 으로 PC 송신 워커에서 폰 수신 파이프라인까지 바이트가 그대로 오는지 본다.
+//
+//   node scripts/cimbar-e2e.mjs           전부 (6 MiB 묶음 포함, 몇 분 걸린다)
+//   node scripts/cimbar-e2e.mjs --quick   작은 시나리오만
+//   node scripts/cimbar-e2e.mjs --only=phone-app-camera   이름 하나만
+//
+// 저장소 뿌리를 작은 정적 서버로 띄우고 **Tauri 와 같은 CSP** 를 헤더로 붙인다
+// (`src-tauri/tauri.conf.json` 에서 읽는다). 그러니 CSP 가 WASM 이나 워커를 막으면 여기서 깨진다.
+// 브라우저는 Playwright 의 Chromium 이다. 카메라는 쓰지 않는다 — 그린 그림을 그대로 넣는다.
+import { createRequire } from "node:module";
+import http from "node:http";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { drive, install } from "./cimbar-e2e/phone-app.js";
+
+const require = createRequire(import.meta.url);
+const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const quick = process.argv.includes("--quick");
+const only = (process.argv.find((a) => a.startsWith("--only=")) || "").slice(7);
+
+const csp = JSON.parse(fs.readFileSync(path.join(root, "src-tauri/tauri.conf.json"), "utf8")).app.security.csp;
+
+const TYPES = {
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".wasm": "application/wasm",
+  ".json": "application/json",
+  ".css": "text/css",
+};
+
+function serve() {
+  const server = http.createServer((req, res) => {
+    const url = new URL(req.url, "http://localhost");
+    const file = path.join(root, decodeURIComponent(url.pathname));
+    if (!file.startsWith(root) || !fs.existsSync(file) || fs.statSync(file).isDirectory()) {
+      res.writeHead(404).end();
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": TYPES[path.extname(file)] || "application/octet-stream",
+      "Content-Security-Policy": csp,
+    });
+    fs.createReadStream(file).pipe(res);
+  });
+  return new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(server)));
+}
+
+const MiB = 1024 * 1024;
+
+/// 실제 폰 앱 화면(`mobile/www/index.html`)을 가짜 카메라로 끝까지 돌린다 (`cimbar-e2e/phone-app.js`).
+const APP_SCENARIOS = [
+  {
+    name: "phone-app-camera",
+    quick: true,
+    // 묶음 3개를 뒤섞어 비춘다. 화면 코드는 1280×720 카메라 프레임 가운데 640 px 로 들어간다.
+    drive: { size: 240_000, segmentBytes: 90_000, order: [1, 2, 0, 1, 2, 0] },
+  },
+];
+
+const SCENARIOS = [
+  {
+    name: "small-roundtrip",
+    quick: true,
+    opts: { items: [{ name: "small.pkc", size: 20_000, seed: 1, encodeId: 5 }] },
+  },
+  {
+    name: "downscaled-700px-with-drops",
+    quick: true,
+    // 1040 px 코드를 700 px 로 줄이고 프레임 30% 를 버린다.
+    opts: { scale: 700 / 1040, drop: 0.3, items: [{ name: "mid.pkc", size: 400_000, seed: 2, encodeId: 9 }] },
+  },
+  {
+    name: "slot-collision-switch",
+    quick: true,
+    // 같은 크기·같은 칸(encodeId 3 과 11 → 슬롯 3)인 두 묶음. a 를 다 받기 전에 b 로 넘어간다.
+    // 슬롯 가드가 없으면 b 의 블록이 a 의 칸에 섞여 들어가 둘 다 틀어진다. 가드는 칸을 비우고
+    // b 를 받게 한다 (a 의 진행은 잃는다 — 그다음 방문에서 다시 받는다).
+    opts: {
+      items: [
+        { name: "a.pkc", size: 300_000, seed: 3, encodeId: 3 },
+        { name: "b.pkc", size: 300_000, seed: 4, encodeId: 11 },
+      ],
+      visits: [{ name: "a.pkc", frames: 25 }, { name: "b.pkc" }, { name: "a.pkc" }],
+    },
+    expectReset: true,
+  },
+  {
+    name: "neighbour-slots-keep-progress",
+    quick: true,
+    // 칸이 다른 두 묶음(4, 5)을 다 받기 전에 번갈아 보여 준다. 폰의 진행이 이어지고 PC 는 멈춘
+    // 자리부터 이으므로, 두 번째 방문에서 끝나야 한다 — 그리고 리셋은 없어야 한다.
+    opts: {
+      items: [
+        { name: "c.pkc", size: 300_000, seed: 5, encodeId: 4 },
+        { name: "d.pkc", size: 300_000, seed: 6, encodeId: 5 },
+      ],
+      visits: [
+        { name: "c.pkc", frames: 25 }, { name: "d.pkc", frames: 25 },
+        { name: "c.pkc", frames: 25 }, { name: "d.pkc", frames: 25 },
+      ],
+    },
+    expectNoReset: true,
+  },
+  {
+    name: "pkc1-container-shuffled",
+    quick: true,
+    // 실제 봉투(PKC1)를 쓴 묶음 4개를 뒤섞인 순서로 보내고, 폰 쪽 segments.js 가 다시 모은다.
+    // encode_id 는 PC 와 같은 규칙(sha[0] + index)이라 이웃 묶음의 칸이 다르다.
+    container: { size: 600_000, segmentBytes: 150_000, order: [2, 0, 3, 1] },
+  },
+  {
+    name: "full-6MiB-segment",
+    quick: false,
+    // 실제 묶음 크기 (6 MiB + 봉투 96 B). 필요한 프레임 수를 잰다.
+    opts: { scanWorkers: 4, items: [{ name: "big.pkc", size: 6 * MiB + 96, seed: 8, encodeId: 17 }] },
+  },
+];
+
+async function main() {
+  const { chromium } = require("playwright");
+  const server = await serve();
+  const port = server.address().port;
+  const browser = await chromium.launch({ args: ["--enable-unsafe-swiftshader", "--use-angle=swiftshader"] });
+  const page = await browser.newPage();
+  const errors = [];
+  page.on("pageerror", (e) => errors.push(String(e)));
+  page.on("console", (m) => {
+    if (m.type() === "error") errors.push(m.text());
+  });
+  await page.goto(`http://127.0.0.1:${port}/scripts/cimbar-e2e/harness.html`);
+  await page.waitForFunction(() => window.e2eReady === true, null, { timeout: 30_000 });
+
+  let failed = 0;
+  for (const sc of SCENARIOS) {
+    if (quick && !sc.quick) continue;
+    if (only && sc.name !== only) continue;
+    if (sc.container) {
+      const res = await page.evaluate((opts) => window.e2e.runContainer(opts), sc.container);
+      const resets = res.events.filter((e) => e.kind === "reset").length;
+      const ok = res.assembled && res.statuses.length === res.count && res.statuses.every((s) => s === "added");
+      if (!ok) failed += 1;
+      console.log(
+        `${ok ? "ok  " : "FAIL"} ${sc.name}: ${res.count} segments, ${res.total} frames, ${res.ms} ms, resets=${resets}, ` +
+          `encodeIds=${JSON.stringify(res.encodeIds)} statuses=${JSON.stringify(res.statuses)} assembled=${res.assembled}`,
+      );
+      continue;
+    }
+    const res = await page.evaluate((opts) => window.e2e.run(opts), sc.opts);
+    const want = sc.opts.items.map((i) => i.name);
+    const okAll = want.every((n) => res.results.some((r) => r.name === n && r.ok));
+    const resets = res.events.filter((e) => e.kind === "reset").length;
+    let ok = okAll && res.results.every((r) => r.ok);
+    if (sc.expectReset && resets === 0) ok = false;
+    if (sc.expectNoReset && resets > 0) ok = false;
+    if (!ok) failed += 1;
+    console.log(
+      `${ok ? "ok  " : "FAIL"} ${sc.name}: ${res.total} frames, ${res.ms} ms (load ${res.loadMs} ms), resets=${resets}, ` +
+        `shown=${JSON.stringify(res.shown)} results=${JSON.stringify(res.results)}`,
+    );
+  }
+  for (const sc of APP_SCENARIOS) {
+    if (quick && !sc.quick) continue;
+    if (only && sc.name !== only) continue;
+    const phone = await browser.newPage({ viewport: { width: 390, height: 844 } });
+    phone.on("pageerror", (e) => errors.push(`[phone] ${e}`));
+    phone.on("console", (m) => {
+      if (m.type() === "error") errors.push(`[phone] ${m.text()}`);
+    });
+    await phone.addInitScript(`(${install.toString()})()`);
+    await phone.goto(`http://127.0.0.1:${port}/mobile/www/index.html`);
+    await phone.waitForFunction(() => document.querySelector('[data-pk="app"]')?.dataset.state === "scanning", null, {
+      timeout: 30_000,
+    });
+    const res = await phone.evaluate(`(${drive.toString()})(${JSON.stringify(sc.drive)})`);
+    const ok = res.state === "complete" && res.textOk === true;
+    if (!ok) failed += 1;
+    console.log(`${ok ? "ok  " : "FAIL"} ${sc.name}: ${JSON.stringify(res)}`);
+    if (process.env.CIMBAR_E2E_SHOT) await phone.screenshot({ path: process.env.CIMBAR_E2E_SHOT });
+    await phone.close();
+  }
+
+  if (errors.length) {
+    console.log("page errors:\n  " + errors.join("\n  "));
+  }
+  await browser.close();
+  server.close();
+  if (failed) {
+    console.error(`${failed} scenario(s) failed`);
+    process.exit(1);
+  }
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

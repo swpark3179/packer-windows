@@ -7,7 +7,7 @@
       name="viewport"
       content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no"
     />
-    <title>Packer 조각 모으기</title>
+    <title>Packer 화면 코드 받기</title>
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
@@ -19,65 +19,59 @@
       <!-- ------------------------------------------------------------ 준비 -->
       <section class="screen" data-pk="intro">
         <div class="intro-body">
-          <h1 class="title">조각 모으기</h1>
+          <h1 class="title">화면 코드 받기</h1>
           <p class="lead">
-            PC 화면의 QR 코드를 차례로 비추면 순번을 알아서 맞춰 모읍니다. 다 모이면 하나의
-            텍스트로 합쳐 <code>.txt</code> 로 저장합니다.
+            PC 의 Packer 가 <strong>휴대폰으로 보내기</strong> 에서 보여 주는 색 코드를 카메라로
+            받습니다. 크기와 상관없이 같은 방법이고, 큰 결과는 묶음으로 나눠 차례로 받습니다. 다
+            받으면 <code>.txt</code> 로 저장하거나 이 폰에서 바로 풉니다.
           </p>
           <ol class="steps">
-            <li>PC 에서 Packer 창을 가능한 크게 키웁니다.</li>
-            <li>아래 버튼을 누르고 QR 코드를 비춥니다.</li>
-            <li>PC 에서 '다음' 으로 장을 넘깁니다. 순서는 상관없습니다.</li>
+            <li>PC 에서 '보내기 시작' 을 누릅니다. 전체 화면으로 키우면 더 빨리 읽힙니다.</li>
+            <li>아래 버튼을 누르고 코드가 네모 안에 꽉 차게 비춥니다.</li>
+            <li>묶음이 여럿이면 PC 가 알아서 넘깁니다. 순서는 상관없습니다.</li>
           </ol>
           <p class="note" data-pk="perm-note"></p>
           <p class="error" data-pk="scan-error" hidden></p>
         </div>
 
         <div class="intro-actions">
-          <button type="button" class="btn btn-primary" data-pk="scan-start">스캔 시작</button>
-          <button type="button" class="btn btn-quiet" data-pk="perm-settings" hidden>
-            설정에서 카메라 권한 켜기
-          </button>
+          <button type="button" class="btn btn-primary" data-pk="scan-start">화면 코드 받기</button>
         </div>
       </section>
 
-      <!-- ------------------------------------------------ 스캔 (카메라 위 오버레이) -->
+      <!-- ------------------------------------------------------------ 받기 (카메라) -->
       <!--
-        스캔 중에는 이 영역만 보인다. 카메라 미리보기가 웹뷰 뒤에 그려지고 나머지는 모두
-        감춰지므로, 화면에 보여야 할 것은 전부 이 안에 있어야 한다.
+        카메라 미리보기(scan-video)가 화면을 채우고, 나머지는 그 위에 판을 깔아 얹는다. 프레임은
+        cimbar-recv.js 가 이 <video> 에서 떠서 WASM 워커로 넘긴다.
       -->
       <section class="screen scan" data-pk="scan-overlay">
+        <video class="scan-video" data-pk="scan-video" playsinline muted autoplay aria-hidden="true"></video>
+
         <header class="scan-head">
           <span class="count tnum" data-pk="scan-progress" aria-live="polite" aria-atomic="true"
           ></span>
           <span class="hint" data-pk="scan-total"></span>
         </header>
 
-        <ul class="chips" data-pk="scan-list" aria-label="조각 순번"></ul>
+        <!-- 묶음마다 하나. 묶음이 여럿이고 칩이 화면에 들어갈 때만 나온다 (app.js 의 CHIP_LIMIT). -->
+        <ul class="chips" data-pk="scan-list" aria-label="묶음" hidden></ul>
 
-        <!--
-          조각이 많아 칩이 화면에 안 들어갈 때 칩 **대신** 나온다 (app.js 의 CHIP_LIMIT).
-          어느 장이 빠졌는지는 위의 scan-total 이 계속 말해 준다.
-
-          스트림 모드에서는 늘 이 막대를 쓰고, 두 층으로 겹쳐 그린다. 뒤의 옅은 층
-          (scan-bar-lead)은 **받은 프레임**이라 계속 자라고, 앞의 층(scan-bar-fill)이 실제로
-          풀린 양이다. 아래 두 줄은 스트림 모드에서만 나온다.
-        -->
-        <div class="progress scan-bar" data-pk="scan-bar" hidden>
+        <!-- 지금 받고 있는 묶음의 진행. 아래 줄은 남은 시간, 혹은 왜 진행이 없는지를 말한다. -->
+        <div class="progress scan-bar" data-pk="scan-bar">
           <div class="progress-track">
-            <div class="progress-lead" data-pk="scan-bar-lead"></div>
             <div class="progress-fill" data-pk="scan-bar-fill"></div>
           </div>
-          <p class="progress-label tnum" data-pk="scan-bar-label" hidden></p>
+          <p class="progress-label tnum" data-pk="scan-bar-label"></p>
           <p class="progress-note tnum" data-pk="scan-bar-note" hidden></p>
         </div>
 
-        <div class="reticle" aria-hidden="true"></div>
+        <div class="reticle-zone" aria-hidden="true"><div class="reticle"></div></div>
 
         <p class="status" data-pk="scan-status" aria-live="polite"></p>
 
         <footer class="scan-foot">
-          <button type="button" class="btn btn-quiet" data-pk="scan-torch" hidden>손전등</button>
+          <!-- 다른 결과의 묶음이 들어왔을 때만 나온다. 받던 것을 버리고 그쪽을 받는다. -->
+          <button type="button" class="btn btn-quiet" data-pk="scan-restart" hidden>그 결과로 새로 받기</button>
           <button type="button" class="btn btn-quiet" data-pk="scan-stop">중단</button>
         </footer>
       </section>
@@ -85,12 +79,12 @@
       <!-- ------------------------------------------------------------ 결과 -->
       <section class="screen" data-pk="result">
         <div class="intro-body">
-          <h1 class="title">다 모았습니다</h1>
+          <h1 class="title">다 받았습니다</h1>
           <p class="lead" data-pk="result-summary"></p>
           <p class="note">
-            합쳐진 텍스트는 <strong>아직 암호화된 상태</strong>입니다. PC 의 Packer
-            <strong>풀기</strong> 탭에 붙여넣고 묶을 때 쓴 암호를 넣어야 파일이 돌아옵니다. 이
-            폰에서 바로 풀려면 아래 <strong>풀어서 저장</strong> 을 고르세요.
+            받은 결과는 <strong>아직 암호화된 상태</strong>입니다. 저장한 <code>.txt</code> 를 PC
+            의 Packer <strong>풀기</strong> 탭에 넣고 묶을 때 쓴 암호를 넣어야 파일이 돌아옵니다.
+            이 폰에서 바로 풀려면 아래 <strong>풀어서 저장</strong> 을 고르세요.
           </p>
 
           <label class="field-label" for="pk-save-name">파일 이름</label>
@@ -156,9 +150,8 @@
           <p class="note" data-pk="result-note"></p>
 
           <!--
-            진행 막대. 보통은 뜨지 않는다 — 16장이면 합쳐 쓰는 데 밀리초라서, 250ms 안에 끝나면
-            아예 만들지 않는다 (`export.js` 의 BUSY_DELAY_MS). 조각 상한이 올라가면 그때 실제로
-            돈다. 데스크톱 `src/index.html` 의 진행 막대와 같은 구조다.
+            진행 막대. 작은 결과에서는 뜨지 않는다 — 250ms 안에 끝나면 아예 만들지 않는다
+            (`export.js` 의 BUSY_DELAY_MS). 데스크톱 `src/index.html` 의 진행 막대와 같은 구조다.
           -->
           <div class="progress" data-pk="export-progress" hidden>
             <div class="progress-track">
@@ -173,12 +166,12 @@
             다른 앱으로 보내기
           </button>
           <button type="button" class="btn btn-quiet" data-pk="scan-save">이 기기에 저장</button>
-          <button type="button" class="btn btn-quiet" data-pk="scan-reset">다시 모으기</button>
+          <button type="button" class="btn btn-quiet" data-pk="scan-reset">새로 받기</button>
         </div>
       </section>
     </div>
 
-    <!-- 순번 하나. `data-got` 이 인식 여부다. -->
+    <!-- 묶음 하나. `data-got` 은 받았는지, `data-active` 는 지금 받는 중인지다. -->
     <template data-pk="chip-template">
       <li class="chip tnum" data-got="false"><span data-field="index"></span></li>
     </template>
