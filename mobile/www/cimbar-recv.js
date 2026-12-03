@@ -29,7 +29,7 @@ export function scanWorkerCount({ cores = 4, ios = false } = {}) {
  * @param {() => Worker} opts.makeSinkWorker
  * @param {number} [opts.scanWorkers]
  * @param {(file: {name: string, bytes: Uint8Array, id: number}) => void} opts.onFile
- * @param {(info: {partials: object[], frames: number, decoded: number}) => void} [opts.onProgress]
+ * @param {(info: object) => void} [opts.onProgress]  `stats()` 와 같은 모양
  * @param {(kind: string, detail?: object) => void} [opts.onEvent]  "reset" | "error"
  */
 export function createCimbarDecoder(opts) {
@@ -45,6 +45,14 @@ export function createCimbarDecoder(opts) {
   let inFlight = 0;
   let frames = 0;
   let decoded = 0;
+  /// 코드를 찾은 프레임 (읽었든 못 읽었든). 0 이면 카메라가 화면 코드를 못 보고 있다.
+  let found = 0;
+  /// 조립기로 넘긴 청크. 이것이 늘어야 진행이 있다.
+  let fresh = 0;
+  /// 이미 다 받은 파일의 청크 — 버렸다. 이것만 늘면 PC 가 받은 묶음을 다시 보여 주고 있다.
+  let stale = 0;
+  /// 마지막으로 조립기로 넘긴 파일의 id.
+  let current = null;
   let closed = false;
 
   // 조립 워커. WASM 이 뜨기 전에 온 청크는 줄 세워 두었다가 뜨면 넘긴다.
@@ -66,8 +74,12 @@ export function createCimbarDecoder(opts) {
     });
   }
 
+  function stats() {
+    return { frames, decoded, found, fresh, stale, current, inFlight, partials: guard.partials() };
+  }
+
   function report() {
-    onProgress({ partials: guard.partials(), frames, decoded });
+    onProgress(stats());
   }
 
   function startSink() {
@@ -114,10 +126,18 @@ export function createCimbarDecoder(opts) {
 
   function onScan(data) {
     inFlight = Math.max(0, inFlight - 1);
-    if (closed || !data.chunks) return;
+    if (closed) return;
+    if (data.chunks || data.none === "nodata") found += 1;
+    if (!data.chunks) return;
     for (const { header, headers, chunks } of splitById(data.chunks).values()) {
       const verdict = guard.admit(header, chunks.length);
-      if (verdict === "done" || verdict === "wait") continue;
+      if (verdict === "done") {
+        stale += chunks.length;
+        continue;
+      }
+      if (verdict === "wait") continue;
+      fresh += chunks.length;
+      current = header.id;
       if (verdict === "reset") {
         resetSink(header).catch((err) => onEvent("error", { where: "sink", error: String(err) }));
       }
@@ -140,6 +160,15 @@ export function createCimbarDecoder(opts) {
     }),
   ]);
 
+  // 워커가 WASM 을 다 띄우기 전에 온 프레임은 받지 않는다 — 넘겨 봐야 오류로 돌아올 뿐이다.
+  let live = false;
+  ready.then(
+    () => {
+      live = true;
+    },
+    () => {},
+  );
+
   return {
     ready,
 
@@ -148,7 +177,7 @@ export function createCimbarDecoder(opts) {
      * @param {{pixels: Uint8Array, format: string, width: number, height: number}} frame
      */
     push(frame) {
-      if (closed || inFlight >= maxInFlight) return false;
+      if (closed || !live || inFlight >= maxInFlight) return false;
       const w = scanners[next];
       next = (next + 1) % scanners.length;
       inFlight += 1;
@@ -157,14 +186,21 @@ export function createCimbarDecoder(opts) {
       return true;
     },
 
-    /** 진행 중인 조립을 모두 버린다 (다른 컨테이너를 새로 받을 때). */
+    /** 진행 중인 조립을 모두 버린다. */
     reset() {
       return resetSink(null);
     },
 
-    stats() {
-      return { frames, decoded, inFlight, partials: guard.partials() };
+    /**
+     * 다 받았던 파일을 잊는다 — 그 파일을 다시 받을 수 있게 한다. 받은 바이트가 봉투 검사에서
+     * 떨어졌을 때 쓴다. 조립기도 다 받은 id 를 기억하고 버리므로 함께 새로 띄운다.
+     */
+    forget(id) {
+      guard.forget(id);
+      return resetSink(null);
     },
+
+    stats,
 
     close() {
       closed = true;

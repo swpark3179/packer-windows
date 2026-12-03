@@ -1,14 +1,12 @@
-// 복원한 컨테이너 바이트를 붙여넣을 수 있는 armor 텍스트로 감싼다.
+// 컨테이너 바이트를 붙여넣을 수 있는 armor 텍스트로 감싼다.
 //
-// 스트림 모드(`stream.js`)만 이걸 쓴다. 조각 모드는 armor 텍스트를 **그대로** 실어 나르므로
-// 이어 붙이기만 하면 끝이지만(`collector.js` 의 `joinCollection`), 스트림 모드는 Base64 를 한
-// 겹 벗긴 원시 바이트를 흘린다 — 프레임마다 33% 를 더 담기 위해서다. 그 대가로 마지막에 폰이
-// 다시 Base64 로 옮겨 적어야 하고, 그게 이 파일이다.
+// 화면 코드(cimbar)는 Base64 를 벗긴 원시 바이트를 실어 나른다 (`segments.js`). 그래서 폰이
+// `.txt` 로 저장하거나 다른 앱으로 보낼 때 여기서 다시 Base64 로 옮겨 적는다.
 //
-// `collector.js` 와 같은 규율: **의존성이 없다.** DOM 도 Capacitor 도 모른다.
+// 의존성이 없다. DOM 도 Capacitor 도 모른다.
 //
-// 결과는 `armor::wrap_single_line()` 과 **바이트 단위로 같아야 한다.** 그래야 조각 모드가
-// 내놓는 `.txt` 와 구별되지 않고, PC 의 풀기 탭이 두 경우를 똑같이 받는다.
+// 결과는 `armor::wrap_single_line()` 과 **바이트 단위로 같아야 한다.** 그래야 PC 의 풀기 탭이
+// 폰이 저장한 `.txt` 를 PC 가 저장한 것과 똑같이 받는다.
 
 export const BEGIN_MARKER = "-----BEGIN PACKER CONTAINER-----";
 export const END_MARKER = "-----END PACKER CONTAINER-----";
@@ -58,6 +56,44 @@ function base64Chunk(bytes) {
  */
 export function toBase64(bytes) {
   return base64Chunk(bytes);
+}
+
+/// `armorText` 가 한 번에 옮겨 적는 바이트 수 (3의 배수). 글자로는 512 KiB 다 — 브리지로 넘기는
+/// 한 덩어리가 이 크기다. 128 MiB 컨테이너면 약 340번 넘긴다. 더 잘게 나누면 넘길 때마다 드는
+/// 고정 비용(직렬화·양보)이 쌓여 저장이 길어지고, 더 크게 하면 한 번에 메인 스레드를 오래 잡는다.
+export const TEXT_STEP_BYTES = 384 * 1024;
+
+/** 바이트 `n` 개를 armor 로 감쌌을 때의 글자 수. */
+export function armorLength(n) {
+  return BEGIN_MARKER.length + 1 + Math.ceil(n / 3) * 4 + 1 + END_MARKER.length + 1;
+}
+
+/**
+ * 컨테이너를 armor 텍스트로 **나눠서** 내놓는다. 이어 붙이면 `armorFromBytes` 와 글자 단위로 같다.
+ *
+ * 128 MiB 컨테이너는 텍스트로 170 MiB 가 넘는다. 한 문자열로 만들면 그 자체로 메모리를 크게 쓰고,
+ * 브리지로 넘길 때 또 복사된다. 그래서 저장(`bridge.js` 의 `writeOne`)이 조각을 하나씩 받아 쓴다.
+ *
+ * @returns {{length: number, chunks: () => Iterable<string>}}
+ */
+export function armorText(bytes, stepBytes = TEXT_STEP_BYTES) {
+  const step = Math.max(3, Math.floor(stepBytes / 3) * 3);
+  return {
+    length: armorLength(bytes.length),
+    *chunks() {
+      const total = bytes.length;
+      if (total <= step) {
+        yield `${BEGIN_MARKER}\n${base64Chunk(bytes)}\n${END_MARKER}\n`;
+        return;
+      }
+      for (let at = 0; at < total; at += step) {
+        let text = base64Chunk(bytes.subarray(at, Math.min(at + step, total)));
+        if (at === 0) text = `${BEGIN_MARKER}\n${text}`;
+        if (at + step >= total) text += `\n${END_MARKER}\n`;
+        yield text;
+      }
+    },
+  };
 }
 
 /**

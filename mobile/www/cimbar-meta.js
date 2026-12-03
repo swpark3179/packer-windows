@@ -127,6 +127,11 @@ export function createSlotGuard() {
       return done.has(id);
     },
 
+    /** 다 받았던 파일을 잊는다. 그 청크가 다시 오면 처음부터 모은다. */
+    forget(id) {
+      done.delete(id);
+    },
+
     /** 이 파일의 진행 (0~1). 장부에 없으면 null. */
     progress(id) {
       for (const owner of active.values()) {

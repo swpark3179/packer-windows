@@ -4,6 +4,7 @@
 // 코드(`src/cimbar-send-worker.js`, `mobile/www/cimbar-*.js`)와 실제 WASM 이 서로 맞물려 바이트가
 // 한 치도 어긋나지 않게 돌아오는가, 그리고 묶음 전환·축소·프레임 손실에서 버티는가다.
 import { createCimbarDecoder } from "/mobile/www/cimbar-recv.js";
+import { addSegment, createAssembly, takeContainer } from "/mobile/www/segments.js";
 
 function rng(seed) {
   let x = seed >>> 0 || 1;
@@ -125,7 +126,8 @@ window.e2e = {
     const r = rng(seed);
     const byName = new Map(items.map((it) => [it.name, it]));
     const want = new Map();
-    for (const it of items) want.set(it.name, await sha(bytesOf(it.size, it.seed)));
+    const dataOf = (it) => it.bytes ?? bytesOf(it.size, it.seed);
+    for (const it of items) want.set(it.name, await sha(dataOf(it)));
     const plan = visits || items.map((it) => ({ name: it.name }));
 
     const shown = [];
@@ -138,7 +140,7 @@ window.e2e = {
         if (rx.files.some((f) => f.name === it.name)) continue;
         const skip = position.get(it.name) || 0;
         const tl = performance.now();
-        await sender.load(bytesOf(it.size, it.seed), it.name, it.encodeId, skip);
+        await sender.load(dataOf(it), it.name, it.encodeId, skip);
         loadMs += performance.now() - tl;
         const before = rx.files.length;
         let n = 0;
@@ -161,7 +163,59 @@ window.e2e = {
     }
     const results = [];
     for (const f of rx.files) results.push({ name: f.name, size: f.bytes.length, ok: (await sha(f.bytes)) === want.get(f.name) });
-    return { ms: Math.round(performance.now() - t0), loadMs: Math.round(loadMs), total, shown, results, events, stats: rx.decoder.stats() };
+    return {
+      ms: Math.round(performance.now() - t0),
+      loadMs: Math.round(loadMs),
+      total,
+      shown,
+      results,
+      events,
+      stats: rx.decoder.stats(),
+      files: rx.files,
+    };
+  },
+
+  /**
+   * 컨테이너 하나를 PKC1 봉투(`src-tauri/src/cimbar.rs` 와 같은 모양)로 나눠 `order` 순서로
+   * 보여 주고, 폰이 되돌린 파일을 `segments.js` 로 다시 모은다. 결과는 원래 컨테이너와 같아야 한다.
+   */
+  async runContainer({ size, seed = 11, segmentBytes, order, ...rest }) {
+    const container = bytesOf(size, seed);
+    const whole = new Uint8Array(await crypto.subtle.digest("SHA-256", container));
+    const count = Math.ceil(size / segmentBytes);
+    const items = [];
+    for (let index = 0; index < count; index += 1) {
+      const offset = index * segmentBytes;
+      const body = container.subarray(offset, Math.min(offset + segmentBytes, size));
+      const out = new Uint8Array(96 + body.length);
+      const view = new DataView(out.buffer);
+      out.set([0x50, 0x4b, 0x43, 0x31], 0);
+      out[4] = 1;
+      view.setUint16(6, index, true);
+      view.setUint16(8, count, true);
+      view.setBigUint64(16, BigInt(size), true);
+      view.setBigUint64(24, BigInt(offset), true);
+      out.set(whole, 32);
+      out.set(new Uint8Array(await crypto.subtle.digest("SHA-256", body)), 64);
+      out.set(body, 96);
+      const hex = [...whole.subarray(0, 8)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      items.push({ name: `packer-${hex}-${index + 1}of${count}.pkc`, bytes: out, encodeId: (whole[0] + index) & 0x7f });
+    }
+    const visits = (order || items.map((_, i) => i)).map((i) => ({ name: items[i].name }));
+    const res = await window.e2e.run({ ...rest, items, visits });
+
+    const assembly = createAssembly();
+    const statuses = [];
+    for (const file of res.files) statuses.push((await addSegment(assembly, file.bytes)).status);
+    let assembled = false;
+    try {
+      const out = await takeContainer(assembly);
+      assembled = (await sha(out)) === (await sha(container));
+    } catch (error) {
+      statuses.push(String(error));
+    }
+    delete res.files;
+    return { ...res, count, statuses, assembled, encodeIds: items.map((it) => it.encodeId) };
   },
 };
 window.e2eReady = true;

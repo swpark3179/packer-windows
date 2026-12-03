@@ -1,29 +1,20 @@
-// Capacitor 네이티브 브리지.
+// Capacitor 네이티브 브리지 — 그리고 카메라.
 //
 // 데스크톱 앱이 `window.__TAURI__` 로 Rust 를 부르는 것과 같은 자리다. Capacitor 는 문서가
 // 열릴 때 `window.Capacitor.Plugins.<이름>` 을 심어 주므로, **번들러 없이도** 네이티브를 부를 수
 // 있다. 그래서 이 프로젝트는 저장소의 다른 프론트엔드와 똑같이 빌드 스텝이 없다.
 //
-// 대가가 하나 있다: `import { Resolution } from "@capacitor-mlkit/barcode-scanning"` 은 맨
-// 이름(bare specifier)이라 웹뷰가 해석하지 못한다. 그래서 **enum 이름이 아니라 와이어 값**을
-// 넘겨야 한다. 그 값들을 아래 한곳에 모아 두고 각각 출처를 적었다 — 흩어지면 틀렸을 때 찾기
-// 어렵고, 틀려도 조용히 기본값으로 동작해 버린다.
+// 맨 이름(bare specifier) import 는 웹뷰가 해석하지 못하므로 플러그인의 enum 이름이 아니라
+// **와이어 값**을 넘긴다. 그 값들을 아래 한곳에 모아 두고 각각 출처를 적었다.
+//
+// 카메라는 네이티브 플러그인이 아니라 웹 표준 `getUserMedia` 로 연다. 화면 코드(cimbar)를 푸는
+// 일은 WASM 워커가 픽셀을 받아서 하므로(`cimbar-recv.js`), 미리보기도 앱 안의 `<video>` 에 그린다.
+// 권한은 Capacitor 가 플랫폼 쪽에서 받는다 — 안드로이드는 `BridgeWebChromeClient` 가 CAMERA
+// 런타임 권한을 물어보고, iOS 는 `NSCameraUsageDescription` 으로 시스템이 한 번 묻는다.
 
 import { toBase64 } from "./armor.js";
-import { chunkText, shouldChunk, uniqueName } from "./export.js";
+import { CHUNK_THRESHOLD, textSource, uniqueName } from "./export.js";
 
-/// `Resolution` — 네이티브는 **정수**로 받는다 (안드로이드 `call.getInt("resolution", 1)`).
-export const RESOLUTION = Object.freeze({
-  "640x480": 0,
-  "1280x720": 1,
-  "1920x1080": 2,
-  "3840x2160": 3,
-});
-
-/// `BarcodeFormat.QrCode`. QR 만 찾게 하면 디코더가 다른 형식을 훑지 않아 더 빠르다.
-const QR_CODE = "QR_CODE";
-/// `LensFacing.Back`
-const BACK = "BACK";
 /// `Directory.Documents` — iOS 는 앱 문서 폴더, 안드로이드는 **공개** Documents 폴더다.
 const DOCUMENTS = "DOCUMENTS";
 /// `Directory.External` — 안드로이드 `context.getExternalFilesDir(null)`. iOS 에는 없다.
@@ -39,142 +30,102 @@ const SUCCESS = "SUCCESS";
 const WARNING = "WARNING";
 
 const plugin = (name) => globalThis.Capacitor?.Plugins?.[name] ?? null;
-const scanner = () => plugin("BarcodeScanner");
 
-/// 네이티브 스캐너가 붙어 있는지. 그냥 브라우저로 이 페이지를 열면 false 다.
-export function hasScanner() {
-  return scanner() !== null;
+// ---------------------------------------------------------------- 카메라
+
+/**
+ * 카메라에 바라는 것. 화면 코드는 1024×1024 판에 색 타일을 촘촘히 그리므로 해상도가 곧 인식률이다.
+ * 720p 로는 판이 화면 높이를 다 채워도 타일 하나에 카메라 픽셀이 둘이 안 된다. 1080p 를 바라고,
+ * 못 주는 기기는 줄 수 있는 만큼 준다 (`ideal` 이라 거절되지 않는다).
+ */
+export const CAMERA_CONSTRAINTS = Object.freeze({
+  audio: false,
+  video: {
+    facingMode: { ideal: "environment" },
+    width: { ideal: 1920 },
+    height: { ideal: 1080 },
+    frameRate: { ideal: 30 },
+  },
+});
+
+const mediaDevices = () => globalThis.navigator?.mediaDevices ?? null;
+
+/// 이 웹뷰가 카메라를 열 수 있는지. 보안 출처(https://localhost, capacitor://localhost)에서만 있다.
+export function hasCamera() {
+  return typeof mediaDevices()?.getUserMedia === "function";
 }
 
-/// 이 기기가 스캔을 지원하는지. 플러그인이 없으면 물어볼 것도 없다.
-export async function isSupported() {
-  const api = scanner();
-  if (!api) return false;
-  try {
-    const result = await api.isSupported();
-    return result?.supported !== false;
-  } catch {
-    // 알 수 없으면 지원한다고 보고 실제 시작에서 실패하게 둔다 — 여기서 막아 버리면
-    // 쓸 수 있는 기기에서도 아무것도 못 하게 된다.
-    return true;
-  }
-}
-
-/// `'granted' | 'denied' | 'prompt' | 'prompt-with-rationale' | 'limited'`
+/**
+ * 카메라 권한을 **묻지 않고** 본다. `"granted" | "denied" | "prompt" | "unknown"`.
+ *
+ * 이미 허용돼 있으면 앱을 열자마자 받기 시작하려고 쓴다. Permissions API 가 없거나 `camera` 를
+ * 모르는 웹뷰는 `"unknown"` 이다 — 그때는 사용자가 버튼을 누를 때까지 기다린다.
+ */
 export async function cameraPermission() {
-  const api = scanner();
-  if (!api) return "denied";
-  const status = await api.checkPermissions();
-  return status?.camera ?? "denied";
-}
-
-export async function requestCameraPermission() {
-  const api = scanner();
-  if (!api) return "denied";
-  const status = await api.requestPermissions();
-  return status?.camera ?? "denied";
-}
-
-export async function openSettings() {
-  await scanner()?.openSettings();
-}
-
-/**
- * 연속 스캔을 시작한다. 미리보기는 웹뷰 **뒤**에 네이티브로 그려진다.
- *
- * `resolution` 이 이 앱에서 가장 중요한 설정이다. 플러그인 기본값은 `1280x720` 인데, Packer 의
- * QR 은 버전 40(여백 포함 185모듈)까지 커진다. 720p 로는 모듈당 카메라 픽셀이 2.3개밖에 안 되어
- * 초점이 맞아도 잘 안 읽힌다. 1080p 면 3.5개로 올라간다.
- */
-export async function startScan(resolution = RESOLUTION["1920x1080"]) {
-  await scanner().startScan({
-    formats: [QR_CODE],
-    lensFacing: BACK,
-    resolution,
-  });
-}
-
-export async function stopScan() {
   try {
-    await scanner()?.stopScan();
+    const status = await globalThis.navigator?.permissions?.query({ name: "camera" });
+    const value = status?.state;
+    return value === "granted" || value === "denied" || value === "prompt" ? value : "unknown";
   } catch {
-    // 이미 멈춰 있는 경우. 멈추려는 것이 목적이므로 실패로 볼 이유가 없다.
+    return "unknown";
   }
-}
-
-/// 인식 이벤트를 받는다. 반환값의 `remove()` 로 뗀다.
-///
-/// **이벤트 이름은 복수형 `barcodesScanned` 다.** 플러그인 README 의 예시는 단수
-/// `barcodeScanned` 를 쓰지만 그쪽은 타입 정의에 없다. 한 프레임에 여러 심볼이 들어올 수 있어
-/// `event.barcodes` 는 배열이다.
-export async function onBarcodes(handler) {
-  return scanner().addListener("barcodesScanned", (event) => {
-    for (const barcode of event?.barcodes ?? []) handler(barcode);
-  });
-}
-
-/// 스캔이 네이티브 쪽에서 죽었을 때 알려 준다 (권한 취소, 카메라 점유 등).
-export async function onScanError(handler) {
-  return scanner().addListener("scanError", (event) => handler(event?.message ?? ""));
 }
 
 /**
- * 심볼에서 텍스트를 꺼낸다.
+ * 카메라를 열어 `<video>` 에 잇는다. 권한을 아직 받지 않았으면 이때 묻는다.
  *
- * `rawValue` 는 심볼이 UTF-8 로 해석됐을 때만 채워진다고 타입 정의가 못박아 두었고, 아니면
- * `bytes` 를 쓰라고 한다. 조각 텍스트는 전부 ASCII 라서(`qr.rs`: "조각 텍스트에는 ASCII 만
- * 넣는다") 바이트를 그대로 글자로 바꿔도 결과가 같다 — 이 두 줄이 기기별 실패 한 종류를 없앤다.
- * 자바 바이트는 음수로 올 수 있어 `& 0xff` 로 되돌린다.
+ * @returns {Promise<MediaStream>}
  */
-export function barcodeText(barcode) {
-  const raw = barcode?.rawValue;
-  if (typeof raw === "string" && raw.length > 0) return raw;
-
-  const bytes = barcode?.bytes;
-  if (Array.isArray(bytes) && bytes.length > 0) {
-    return bytes.map((byte) => String.fromCharCode(byte & 0xff)).join("");
+export async function openCamera(video) {
+  const devices = mediaDevices();
+  if (!devices) throw new Error("이 기기에서는 카메라를 쓸 수 없습니다.");
+  const stream = await devices.getUserMedia(CAMERA_CONSTRAINTS);
+  if (video) {
+    // iOS 는 셋 다 있어야 전체 화면으로 튀어나가지 않고 제자리에서 재생한다.
+    video.muted = true;
+    video.playsInline = true;
+    video.setAttribute("playsinline", "");
+    video.srcObject = stream;
+    try {
+      await video.play?.();
+    } catch (error) {
+      closeCamera(video, stream);
+      throw error;
+    }
   }
-  return "";
+  return stream;
 }
 
-/**
- * 심볼에서 **원시 바이트**를 꺼낸다. 스트림 모드 프레임용이다.
- *
- * 조각 모드는 ASCII 텍스트라 `rawValue` 로 충분하지만, 스트림 프레임은 XOR 된 바이너리다.
- * `rawValue` 는 UTF-8 로 해석됐을 때만 채워진다고 타입 정의가 못박아 두었으므로 바이너리에서는
- * 비거나 깨진 글자가 온다. 그래서 여기서는 `rawValue` 를 **보지 않는다.**
- *
- * 자바 바이트는 음수로 올 수 있어 `& 0xff` 로 되돌린다.
- */
-export function barcodeBytes(barcode) {
-  const bytes = barcode?.bytes;
-  if (Array.isArray(bytes) && bytes.length > 0) {
-    return Uint8Array.from(bytes, (byte) => byte & 0xff);
+/// 카메라를 놓는다. 트랙을 멈추지 않으면 안드로이드는 카메라 표시등을 계속 켜 둔다.
+export function closeCamera(video, stream) {
+  for (const track of stream?.getTracks?.() ?? []) {
+    try {
+      track.stop();
+    } catch {
+      // 이미 멈춘 트랙.
+    }
   }
-  // `bytes` 를 주지 않는 기기를 위한 최후의 수단. ASCII 범위 밖이 섞이면 어차피 CRC 가 잡는다.
-  const raw = barcode?.rawValue;
-  if (typeof raw === "string" && raw.length > 0) {
-    return Uint8Array.from(raw, (ch) => ch.charCodeAt(0) & 0xff);
-  }
-  return new Uint8Array(0);
-}
-
-// ---------------------------------------------------------------- 손전등
-
-export async function torchAvailable() {
-  try {
-    const result = await scanner()?.isTorchAvailable();
-    return result?.available === true;
-  } catch {
-    return false;
+  if (video) {
+    try {
+      video.pause?.();
+    } catch {
+      // 재생 중이 아니었다.
+    }
+    video.srcObject = null;
   }
 }
 
-export async function setTorch(on) {
-  const api = scanner();
-  if (!api) return;
-  if (on) await api.enableTorch();
-  else await api.disableTorch();
+/** `"denied" | "missing" | "busy" | "other"` — 화면이 할 말을 고르는 데 쓴다. */
+export function cameraErrorKind(error) {
+  const name = error?.name ?? "";
+  if (name === "NotAllowedError" || name === "SecurityError" || name === "PermissionDeniedError") {
+    return "denied";
+  }
+  if (name === "NotFoundError" || name === "OverconstrainedError" || name === "DevicesNotFoundError") {
+    return "missing";
+  }
+  if (name === "NotReadableError" || name === "AbortError" || name === "TrackStartError") return "busy";
+  return "other";
 }
 
 // ---------------------------------------------------------------- 내보내기
@@ -201,22 +152,24 @@ const filesystem = () => plugin("Filesystem");
 const yieldFrame = () => new Promise((resolve) => setTimeout(resolve, 0));
 
 /**
- * 텍스트 하나를 한 폴더에 쓴다. 크면 나눠 쓰고 그때마다 `onProgress(done, total)` 를 부른다.
+ * 텍스트 하나를 한 폴더에 쓴다. 크면 나눠 쓰고 그때마다 `onProgress(done, total)` 를 부른다 (글자 수).
  *
- * 짧은 텍스트는 나누지 않는다 (`shouldChunk`). 지금 조각 상한(16장)에서 합친 텍스트는 약
- * 46,000자라 늘 이쪽 길로 간다 — 나눠 쓰기는 조각 상한이 올라갔을 때를 위한 길이다.
+ * `text` 는 문자열이거나 `{ length, chunks() }` 다 (`armor.js` 의 `armorText`). 큰 컨테이너는
+ * 후자로 와서 **거대한 문자열을 한 번도 만들지 않는다** — 128 MiB 컨테이너는 텍스트로 170 MiB 다.
+ *
+ * 짧은 텍스트는 나누지 않는다 (`CHUNK_THRESHOLD`). 수십 KB 짜리 결과는 이 길로 간다.
  *
  * 중간에 실패하면 **쓰다 만 파일을 지운다.** 잘린 컨테이너가 PC 로 건너가면 한참 뒤 GCM 인증
- * 실패로만 나타나는데, `collector.js` 가 조각 단계에서 그 상황을 막으려고 애쓰는 것과 같은
- * 이유로 여기서도 남겨 두면 안 된다.
+ * 실패로만 나타나고, 그때는 무엇이 문제였는지도 모른 채 처음부터 다시 받아야 한다.
  */
 async function writeOne(api, { fileName, directory, text, onProgress }) {
-  const total = text.length;
+  const source = typeof text === "string" ? textSource(text) : text;
+  const total = source.length;
 
-  if (!shouldChunk(text)) {
+  if (total < CHUNK_THRESHOLD) {
     const written = await api.writeFile({
       path: fileName,
-      data: text,
+      data: [...source.chunks()].join(""),
       directory,
       encoding: UTF8,
       recursive: true,
@@ -225,26 +178,28 @@ async function writeOne(api, { fileName, directory, text, onProgress }) {
     return { uri: written?.uri ?? "", directory };
   }
 
-  const chunks = chunkText(text);
+  const chunks = source.chunks()[Symbol.iterator]();
+  const first = chunks.next();
+  const head = first.done ? "" : first.value;
 
   // 첫 쓰기는 try 밖에 둔다. 여기서 실패했다면 파일이 만들어지지도 않았으므로 지울 것이 없다 —
   // 안에 넣으면 애초에 쓸 수 없는 폴더(권한 없음)에까지 삭제를 한 번씩 날리게 된다.
   const written = await api.writeFile({
     path: fileName,
-    data: chunks[0],
+    data: head,
     directory,
     encoding: UTF8,
     recursive: true,
   });
-  let done = chunks[0].length;
+  let done = head.length;
   onProgress?.(done, total);
 
   try {
-    for (const chunk of chunks.slice(1)) {
+    for (let next = chunks.next(); !next.done; next = chunks.next()) {
       await yieldFrame();
       // `appendFile` 은 `uri` 를 돌려주지 않는다. 첫 쓰기의 것을 들고 간다.
-      await api.appendFile({ path: fileName, data: chunk, directory, encoding: UTF8 });
-      done += chunk.length;
+      await api.appendFile({ path: fileName, data: next.value, directory, encoding: UTF8 });
+      done += next.value.length;
       onProgress?.(done, total);
     }
   } catch (error) {
@@ -445,7 +400,7 @@ export async function shareText(fileName, text, onProgress = null, onReady = nul
 
   try {
     // `text` 는 넘기지 않는다. 함께 주면 안드로이드가 `text/plain` 으로 굳혀 첨부가 사라진다.
-    const result = await api.share({ title: fileName, files: [uri], dialogTitle: "조각 파일 보내기" });
+    const result = await api.share({ title: fileName, files: [uri], dialogTitle: "받은 결과 보내기" });
     return { shared: true, activityType: result?.activityType ?? "" };
   } catch (error) {
     // 사용자가 시트를 닫으면 두 플랫폼 모두 "Share canceled" 로 거절한다. 오류가 아니다.
@@ -475,8 +430,8 @@ export async function buzz(kind) {
   }
 }
 
-/// 스캔하는 동안 화면이 꺼지지 않게 한다. 자동 넘김이 한 바퀴 도는 동안 화면이 꺼지면
-/// 흐름이 끊긴다 — 128장이면 45초쯤 폰을 들고만 있게 된다.
+/// 받는 동안 화면이 꺼지지 않게 한다. 묶음 하나에 1분쯤 폰을 들고만 있게 되는데, 그사이 화면이
+/// 꺼지면 카메라도 함께 멈춘다.
 export async function keepAwake(on) {
   const api = plugin("KeepAwake");
   if (!api) return;

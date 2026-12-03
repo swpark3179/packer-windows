@@ -2,16 +2,21 @@
 //
 //   npm install && npm test
 //
-// `index.html` 을 jsdom 에 올리고 `window.Capacitor` 를 가짜 브리지로 바꿔치기한 뒤 `app.js` 를
-// 그대로 실행한다 (데스크톱 `tests/frontend.test.js` 가 `window.__TAURI__` 를 바꿔치기하는 것과
-// 같은 방식이다). 덕분에 자동 시작, 해상도 설정, 칩 목록, 중복 무시, 완료 전환, 파일 저장까지
-// 기기 없이 확인된다.
+// `index.html` 을 jsdom 에 올리고, 네이티브(`window.Capacitor`)·카메라(`navigator.mediaDevices`)·
+// 화면 코드 수신기(`globalThis.PackerCimbarReceiver`)를 가짜로 바꿔치기한 뒤 `app.js` 를 그대로
+// 실행한다 (데스크톱 `tests/frontend.test.js` 가 `window.__TAURI__` 와 `PackerCimbarSender` 를
+// 바꿔치기하는 것과 같은 방식이다). 덕분에 자동 시작, 묶음 모으기, 진행 표시, 완료 전환, 파일
+// 저장·풀기까지 기기 없이 확인된다.
 //
-// jsdom 이 없으면 이 파일은 건너뛴다 — `collector.test.js` 는 의존성이 없어서 설치 없이도
-// 돌아야 하고, 그 성질을 지키려고 여기만 선택적으로 둔다.
+// 가짜 수신기는 파일(= PKC1 봉투를 쓴 묶음)을 곧바로 내놓는다. 실제 WASM 으로 PC 송신기와 맞물려
+// 도는 것은 `scripts/cimbar-e2e.mjs` 가, 워커 배선은 `tests/cimbar.test.js` 가 본다.
+//
+// jsdom 이 없으면 이 파일은 건너뛴다 — 다른 테스트들은 의존성이 없어서 설치 없이도 돌아야 하고,
+// 그 성질을 지키려고 여기만 선택적으로 둔다.
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { before, describe, it } from "node:test";
@@ -25,22 +30,19 @@ try {
 }
 
 const root = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
-
-// Rust 인코더가 만든 골든 픽스처. 스트림 모드는 이걸 그대로 먹여 검증한다.
-const streamGolden = JSON.parse(
-  fs.readFileSync(path.join(root, "tests", "fixtures", "stream-frames.json"), "utf8"),
-);
 const unhex = (text) =>
-  Uint8Array.from({ length: text.length / 2 }, (_, i) =>
-    Number.parseInt(text.slice(i * 2, i * 2 + 2), 16),
-  );
-const STREAM_SOURCE = unhex(streamGolden.source);
-const STREAM_FRAMES = streamGolden.frames.map(unhex);
+  Uint8Array.from({ length: text.length / 2 }, (_, i) => Number.parseInt(text.slice(i * 2, i * 2 + 2), 16));
+
+// Rust 가 만든 골든 픽스처 — 1,000 B 컨테이너를 300 B 씩 4묶음으로 (`src-tauri/tests/cimbar_format.rs`).
+const golden = JSON.parse(fs.readFileSync(path.join(root, "tests", "fixtures", "cimbar-envelope.json"), "utf8"));
+const SOURCE = unhex(golden.source);
+const SEGMENTS = golden.segments.map((s) => ({ name: s.name, encodeId: s.encodeId, bytes: unhex(s.bytes) }));
 
 // '풀어서 저장' 의 입력. 실제 묶기와 같은 길을 지난 컨테이너다 (`src-tauri/tests/unpack_format.rs`).
 const unpackGolden = JSON.parse(
   fs.readFileSync(path.join(root, "tests", "fixtures", "unpack-container.json"), "utf8"),
 );
+const UNPACK_CONTAINER = new Uint8Array(Buffer.from(unpackGolden.armor.split("\n")[1], "base64"));
 const { memoryFilesystem } = await import("./memory-fs.js");
 
 // 타이밍을 여기에 다시 적지 않는다. `export.js` 가 바뀌면 테스트가 함께 움직여야 한다.
@@ -48,32 +50,47 @@ const { BUSY_DELAY_MS, BUSY_HOLD_MS } = await import("../www/export.js");
 const BEGIN = "-----BEGIN PACKER CONTAINER-----";
 const END = "-----END PACKER CONTAINER-----";
 
-/** `armor::pieces()` 와 같은 조각 나누기 (collector.test.js 와 같은 계산). */
-function makePieces(body, parts) {
-  const wanted = Math.ceil(body.length / Math.max(parts, 1));
-  const per = Math.max(4, wanted % 4 === 0 ? wanted : wanted + (4 - (wanted % 4)));
-  const slices = [];
-  for (let at = 0; at < body.length; at += per) slices.push(body.slice(at, at + per));
-  const total = slices.length;
-  return slices.map((slice, at) => {
-    let out = "";
-    if (at === 0) out += `${BEGIN}\n`;
-    out += `#${at + 1}/${total}\n${slice}\n`;
-    if (at + 1 === total) out += `${END}\n`;
-    return out;
+/** `armor::wrap_single_line()` 의 참조 구현. */
+const armored = (bytes) => `${BEGIN}\n${Buffer.from(bytes).toString("base64")}\n${END}\n`;
+
+const sha = (bytes) => crypto.createHash("sha256").update(bytes).digest();
+
+/** 컨테이너를 `size` 씩 잘라 PKC1 봉투를 씌운다 (`cimbar.rs` 의 `segment()` 와 같다). */
+function envelopes(container, size = container.length) {
+  const whole = sha(container);
+  const count = Math.ceil(container.length / size);
+  return Array.from({ length: count }, (_, index) => {
+    const offset = index * size;
+    const body = container.subarray(offset, Math.min(offset + size, container.length));
+    const out = new Uint8Array(96 + body.length);
+    const view = new DataView(out.buffer);
+    out.set([0x50, 0x4b, 0x43, 0x31], 0);
+    out[4] = 1;
+    view.setUint16(6, index, true);
+    view.setUint16(8, count, true);
+    view.setBigUint64(16, BigInt(container.length), true);
+    view.setBigUint64(24, BigInt(offset), true);
+    out.set(whole, 32);
+    out.set(sha(body), 64);
+    out.set(body, 96);
+    return { bytes: out, encodeId: (whole[0] + index) & 0x7f };
   });
 }
 
-/** 40자, 3장으로 16/16/8 로 갈라진다. */
-const BODY = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmn";
+/** 묶음 하나짜리 작은 결과. */
+const SMALL = Uint8Array.from({ length: 900 }, (_, i) => (i * 37 + 11) % 256);
+const [SMALL_SEGMENT] = envelopes(SMALL);
 
 /** `app.js` 는 모듈 캐시를 타므로 테스트마다 다른 주소로 불러 새 인스턴스를 만든다. */
 let instance = 0;
+const originalNavigator = Object.getOwnPropertyDescriptor(globalThis, "navigator");
 
 /**
- * jsdom 창과 가짜 네이티브 브리지를 세우고 `app.js` 를 실행한다.
+ * jsdom 창과 가짜 네이티브·카메라·수신기를 세우고 `app.js` 를 실행한다.
  *
- * @param {{permission?: string, torch?: boolean}} options
+ * @param {{permission?: string, cameraError?: string, noCamera?: boolean, decoderError?: string,
+ *          platform?: string, memfs?: boolean, slowWriteMs?: number, failWrite?: string[],
+ *          share?: boolean, shareError?: string, activityType?: string}} options
  */
 async function boot(options = {}) {
   const html = fs.readFileSync(path.join(root, "www", "index.html"), "utf8");
@@ -81,13 +98,78 @@ async function boot(options = {}) {
 
   globalThis.window = dom.window;
   globalThis.document = dom.window.document;
+  // jsdom 은 미디어 재생을 구현하지 않는다 (부르면 콘솔에 "Not implemented" 를 남긴다).
+  dom.window.HTMLMediaElement.prototype.play = async function play() {};
+  dom.window.HTMLMediaElement.prototype.pause = function pause() {};
 
   const log = [];
   const written = [];
   const appended = [];
   const shared = [];
-  const listeners = {};
 
+  // ------------------------------------------------------------ 카메라
+  const camera = { opened: 0, stopped: 0, constraints: null };
+  const nav = {
+    hardwareConcurrency: 4,
+    permissions: { query: async () => ({ state: options.permission ?? "granted" }) },
+  };
+  if (!options.noCamera) {
+    nav.mediaDevices = {
+      getUserMedia: async (constraints) => {
+        camera.constraints = constraints;
+        if (options.cameraError) throw Object.assign(new Error(options.cameraError), { name: options.cameraError });
+        camera.opened += 1;
+        log.push(["camera"]);
+        return {
+          getTracks: () => [
+            {
+              stop: () => {
+                camera.stopped += 1;
+                log.push(["cameraStop"]);
+              },
+            },
+          ],
+        };
+      },
+    };
+  }
+  Object.defineProperty(globalThis, "navigator", { value: nav, configurable: true, writable: true });
+
+  // ------------------------------------------------------------ 화면 코드 수신기
+  const decoders = [];
+  globalThis.PackerCimbarReceiver = {
+    createCimbarDecoder(opts) {
+      const fake = {
+        opts,
+        closed: false,
+        forgotten: [],
+        stats: { frames: 0, decoded: 0, found: 0, fresh: 0, stale: 0, current: null, inFlight: 0, partials: [] },
+      };
+      const ready = options.decoderError ? Promise.reject(new Error(options.decoderError)) : Promise.resolve();
+      fake.decoder = {
+        ready,
+        push: () => true,
+        stats: () => ({ ...fake.stats, partials: fake.stats.partials.map((p) => ({ ...p })) }),
+        reset: async () => {},
+        forget: async (id) => {
+          fake.forgotten.push(id);
+        },
+        close: () => {
+          fake.closed = true;
+          log.push(["decoderClose"]);
+        },
+      };
+      decoders.push(fake);
+      log.push(["decoder"]);
+      return fake.decoder;
+    },
+    startFramePump(video, decoder) {
+      log.push(["pump", video?.dataset?.pk, decoder === decoders.at(-1)?.decoder]);
+      return () => log.push(["pumpStop"]);
+    },
+  };
+
+  // ------------------------------------------------------------ 네이티브
   // '풀어서 저장' 은 폴더를 만들고 옮기고 지운다. 그 결과를 물어야 해서 상태를 들고 있는
   // 메모리 파일 시스템을 쓴다. `slowWriteMs` 는 풀어내는 동안 막대가 뜨게 하려는 것이다.
   const memory = options.memfs ? memoryFilesystem() : null;
@@ -101,21 +183,6 @@ async function boot(options = {}) {
 
   globalThis.Capacitor = {
     Plugins: {
-      BarcodeScanner: {
-        isSupported: async () => ({ supported: true }),
-        checkPermissions: async () => ({ camera: options.permission ?? "granted" }),
-        requestPermissions: async () => ({ camera: options.permission ?? "granted" }),
-        startScan: async (given) => log.push(["startScan", given]),
-        stopScan: async () => log.push(["stopScan"]),
-        isTorchAvailable: async () => ({ available: options.torch !== false }),
-        enableTorch: async () => log.push(["enableTorch"]),
-        disableTorch: async () => log.push(["disableTorch"]),
-        openSettings: async () => log.push(["openSettings"]),
-        addListener: async (name, handler) => {
-          listeners[name] = handler;
-          return { remove: async () => delete listeners[name] };
-        },
-      },
       Filesystem: memory?.api ?? {
         writeFile: async (given) => {
           if ((options.failWrite ?? []).includes(given.directory)) {
@@ -137,7 +204,10 @@ async function boot(options = {}) {
         },
       },
       Haptics: { impact: async () => log.push(["buzz"]), notification: async () => log.push(["buzz"]) },
-      KeepAwake: { keepAwake: async () => {}, allowSleep: async () => {} },
+      KeepAwake: {
+        keepAwake: async () => log.push(["awake"]),
+        allowSleep: async () => log.push(["sleep"]),
+      },
     },
     getPlatform: () => options.platform ?? "android",
   };
@@ -147,48 +217,57 @@ async function boot(options = {}) {
 
   const settle = () => new Promise((resolve) => setTimeout(resolve, 5));
   await settle();
+  await settle();
 
-  return {
+  const el = (hook) => dom.window.document.querySelector(`[data-pk="${hook}"]`);
+  let nextFile = 1;
+
+  const app = {
     dom,
     log,
+    camera,
+    decoders,
     memory,
     written,
     appended,
     shared,
     settle,
-    /** 시간이 흐르게 둔다 — 진행 막대의 지연 표시를 확인할 때 쓴다. */
+    el,
+    /** 시간이 흐르게 둔다 — 진행 막대의 지연 표시나 계기를 확인할 때 쓴다. */
     wait: (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+    state: () => el("app").dataset.state,
+    decoder: () => decoders.at(-1),
+    /** 수신기가 파일(묶음) 하나를 되돌린 것처럼 먹인다. */
+    receive: async (segment, id = nextFile++) => {
+      app.decoder().opts.onFile({ name: `f${id}`, bytes: segment.bytes ?? segment, id });
+      await settle();
+      await settle();
+    },
+    /** 수신기의 진행 보고. `patch` 는 `stats()` 에 덮어쓴다. */
+    progress: async (patch) => {
+      const fake = app.decoder();
+      Object.assign(fake.stats, patch);
+      fake.opts.onProgress(fake.decoder.stats());
+      await settle();
+    },
     /** 저장·보내기 버튼을 누르되 **끝날 때까지 기다리지 않는다.** */
-    press: (hook) => {
-      dom.window.document.querySelector(`[data-pk="${hook}"]`)?.click();
-    },
-    el: (hook) => dom.window.document.querySelector(`[data-pk="${hook}"]`),
-    state: () => dom.window.document.querySelector('[data-pk="app"]').dataset.state,
-    /** QR 한 장을 인식한 것처럼 먹인다. */
-    scan: async (text) => {
-      listeners.barcodesScanned?.({ barcodes: [{ rawValue: text }] });
-      await settle();
-    },
-    /** 스트림 프레임 한 장. 바이너리라 `bytes` 로만 온다. */
-    scanFrame: async (frame) => {
-      listeners.barcodesScanned?.({ barcodes: [{ bytes: Array.from(frame) }] });
-      await settle();
-    },
-    /** `rawValue` 가 빈 기기를 흉내 낸다 — `bytes` 로 떨어져야 한다. */
-    scanBytes: async (text) => {
-      const bytes = [...text].map((ch) => ch.charCodeAt(0));
-      listeners.barcodesScanned?.({ barcodes: [{ bytes }] });
-      await settle();
-    },
+    press: (hook) => el(hook)?.click(),
     click: async (hook) => {
-      dom.window.document.querySelector(`[data-pk="${hook}"]`)?.click();
+      el(hook)?.click();
       await settle();
     },
     /** 체크 상자를 사람이 누른 것처럼 바꾼다 (`change` 이벤트까지). */
     check: async (hook, on) => {
-      const box = dom.window.document.querySelector(`[data-pk="${hook}"]`);
+      const box = el(hook);
       box.checked = on;
       box.dispatchEvent(new dom.window.Event("change"));
+      await settle();
+    },
+    /** 앱이 가려지거나 돌아온 것처럼. */
+    visible: async (shown) => {
+      Object.defineProperty(dom.window.document, "hidden", { value: !shown, configurable: true });
+      dom.window.document.dispatchEvent(new dom.window.Event("visibilitychange"));
+      await settle();
       await settle();
     },
     /** 조건이 설 때까지 기다린다. 풀기는 Argon2 와 여러 번의 쓰기를 지나 끝난다. */
@@ -200,13 +279,18 @@ async function boot(options = {}) {
       }
     },
   };
+  return app;
 }
 
-/** 픽스처의 컨테이너를 조각으로 나눠 모두 읽힌 상태까지 간다. */
+/** 골든 픽스처의 네 묶음을 모두 받아 결과 화면까지 간다. */
+async function receiveAll(app, segments = SEGMENTS) {
+  for (const segment of segments) await app.receive(segment);
+  await app.until(() => app.state() === "complete");
+}
+
+/** '풀어서 저장' 용 컨테이너를 세 묶음으로 받아 결과 화면까지 간다. */
 async function collectGolden(app) {
-  const body = unpackGolden.armor.split("\n")[1];
-  for (const piece of makePieces(body, 3)) await app.scan(piece);
-  assert.equal(app.state(), "complete");
+  await receiveAll(app, envelopes(UNPACK_CONTAINER, 7_500));
 }
 
 describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm install 후 다시" }, () => {
@@ -214,259 +298,296 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
     assert.ok(JSDOM, "jsdom");
   });
 
-  it("권한이 이미 있으면 스스로 스캔을 시작한다", async () => {
+  // ------------------------------------------------------------ 시작
+
+  it("권한이 이미 있으면 스스로 카메라를 열고 받기 시작한다", async () => {
     const app = await boot();
     assert.equal(app.state(), "scanning");
-    assert.ok(app.log.some(([name]) => name === "startScan"));
+    assert.equal(app.camera.opened, 1);
+    assert.equal(app.decoders.length, 1);
+    // 프레임 펌프는 앱 안의 <video> 에서 떠서 방금 띄운 디코더로 넣는다.
+    assert.deepEqual(app.log.find(([name]) => name === "pump"), ["pump", "scan-video", true]);
+    assert.ok(app.log.some(([name]) => name === "awake"), "받는 동안 화면이 꺼지면 안 된다");
+    assert.equal(app.el("scan-progress").textContent, "0%");
+    assert.match(app.el("scan-total").textContent, /비추면 바로 받기 시작합니다/);
+    assert.equal(app.el("scan-list").hidden, true, "묶음 수를 모르면 칩이 없다");
   });
 
-  it("1080p 로 QR 만 찾는다", async () => {
+  it("뒤 카메라를 1080p 로 바란다", async () => {
+    // 화면 코드는 타일이 촘촘해서 해상도가 곧 인식률이다.
     const app = await boot();
-    const [, options] = app.log.find(([name]) => name === "startScan");
-
-    // 이 세 줄이 인식률을 쥐고 있다. 플러그인 기본값은 720p(=1) 인데 버전 40 심볼에는 부족하다.
-    assert.equal(options.resolution, 2, "1920x1080 의 와이어 값");
-    assert.deepEqual(options.formats, ["QR_CODE"]);
-    assert.equal(options.lensFacing, "BACK");
+    const { video } = app.camera.constraints;
+    assert.deepEqual(video.facingMode, { ideal: "environment" });
+    assert.deepEqual(video.width, { ideal: 1920 });
+    assert.deepEqual(video.height, { ideal: 1080 });
   });
 
-  it("권한이 없으면 물어보기 전에 설명을 먼저 보여 준다", async () => {
-    const app = await boot({ permission: "denied" });
+  it("권한을 아직 안 받았으면 물어보기 전에 설명을 먼저 보여 준다", async () => {
+    const app = await boot({ permission: "prompt" });
     assert.equal(app.state(), "idle");
-    assert.equal(app.el("scan-torch").hidden, true);
+    assert.equal(app.camera.opened, 0);
+    assert.match(app.el("perm-note").textContent, /카메라 권한을 물어봅니다/);
+    assert.equal(app.el("scan-start").textContent.trim(), "화면 코드 받기", "PC 안내 문구와 같은 이름");
 
     await app.click("scan-start");
-    assert.equal(app.state(), "denied");
-    assert.equal(app.el("perm-settings").hidden, false);
+    assert.equal(app.state(), "scanning");
   });
 
-  it("첫 조각에서 전체 장수와 칩 목록이 생긴다", async () => {
-    const app = await boot();
-    const pieces = makePieces(BODY, 3);
+  it("권한을 거절하면 어디서 켜는지 알려 준다", async () => {
+    const android = await boot({ permission: "prompt", cameraError: "NotAllowedError" });
+    await android.click("scan-start");
+    assert.equal(android.state(), "denied");
+    assert.match(android.el("perm-note").textContent, /설정 → 애플리케이션 → Packer Scanner → 권한/);
+    assert.equal(android.decoders.length, 0, "카메라 없이 워커를 띄우지 않는다");
 
-    await app.scan(pieces[1]);
-    assert.equal(app.el("scan-progress").textContent, "1 / 3");
-    assert.equal(app.el("scan-list").children.length, 3);
-    assert.equal(app.el("scan-list").children[1].dataset.got, "true");
-    assert.equal(app.el("scan-list").children[0].dataset.got, "false");
-    assert.match(app.el("scan-total").textContent, /남은 순번 1, 3 \(2장\)/);
+    const ios = await boot({ permission: "prompt", cameraError: "NotAllowedError", platform: "ios" });
+    await ios.click("scan-start");
+    assert.match(ios.el("perm-note").textContent, /설정 → Packer Scanner → 카메라/);
   });
 
-  it("조각이 많으면 칩 대신 막대로 바꾼다", async () => {
-    // 128장을 폰 화면에 늘어놓으면 카메라를 덮는다. 칩을 **더하는** 게 아니라 **바꾼다** —
-    // 어느 장이 빠졌는지는 scan-total 이 계속 말해 준다.
-    const app = await boot();
-    const body = "ABCD".repeat(40); // 160자 → 40조각
-    const pieces = makePieces(body, 40);
-    assert.ok(pieces.length > 24, `${pieces.length}장`);
-
-    await app.scan(pieces[0]);
-
-    assert.equal(app.el("scan-list").hidden, true);
-    assert.equal(app.el("scan-bar").hidden, false);
-    assert.equal(app.el("scan-bar").getAttribute("aria-valuenow"), "3");
-    // 많이 남아도 **옮겨 칠 수 있는 글자**로 말한다. 이어진 번호는 범위로 접는다.
-    assert.match(app.el("scan-total").textContent, /남은 순번 2~40 \(39장\)/);
-
-    await app.scan(pieces[1]);
-    assert.equal(app.el("scan-bar").getAttribute("aria-valuenow"), "5");
+  it("카메라를 다른 앱이 쓰고 있으면 그렇게 말한다", async () => {
+    const app = await boot({ permission: "prompt", cameraError: "NotReadableError" });
+    await app.click("scan-start");
+    assert.equal(app.state(), "idle");
+    assert.equal(app.el("scan-error").hidden, false);
+    assert.match(app.el("scan-error").textContent, /다른 앱이 카메라를 쓰고 있습니다/);
   });
 
-  it("스트림 프레임을 알아보고 끝까지 복원해 저장한다", async () => {
-    // 사용자에게 모드를 묻지 않는다 — 첫 심볼의 매직이 말해 준다. 프레임은 Rust 인코더가
-    // 만든 골든 픽스처를 그대로 쓴다 (tests/fixtures/stream-frames.json).
-    const app = await boot();
-    for (const frame of STREAM_FRAMES) {
-      await app.scanFrame(frame);
-      if (app.state() === "complete") break;
-    }
-    // 화면은 복원되는 즉시 넘어가고, 텍스트로 옮겨 적는 일은 그 뒤에 이어진다.
-    await app.wait(60);
-
-    assert.equal(app.state(), "complete", "다 모으면 결과로 넘어가야 한다");
-    assert.ok(app.log.some(([name]) => name === "stopScan"), "카메라를 놓아야 한다");
-    assert.match(app.el("result-summary").textContent, /^1,000바이트를 모두 복원했습니다/);
-
-    await app.click("scan-save");
-
-    // 저장된 텍스트가 `armor::wrap_single_line()` 과 같은 모양이라야 풀기 탭이 그대로 받는다.
-    const [file] = app.written;
-    const lines = file.data.split("\n");
-    assert.equal(lines[0], "-----BEGIN PACKER CONTAINER-----");
-    assert.equal(lines[2], "-----END PACKER CONTAINER-----");
-    assert.equal(lines[1], Buffer.from(STREAM_SOURCE).toString("base64"));
+  it("카메라를 쓸 수 없는 화면이면 시작 버튼을 잠근다", async () => {
+    const app = await boot({ noCamera: true });
+    assert.equal(app.state(), "unsupported");
+    assert.equal(app.el("scan-start").disabled, true);
+    assert.match(app.el("perm-note").textContent, /앱 안에서 열어 주세요/);
   });
 
-  it("조각을 모으는 중이면 스트림 프레임에 갈아타지 않는다", async () => {
-    // 모드는 첫 심볼로 정해지고 다 모을 때까지 바뀌지 않는다. 뒤늦게 다른 묶음이 들어와도
-    // 모으던 것을 버리면 안 된다.
-    const app = await boot();
-    await app.scan(makePieces(BODY, 3)[0]);
-    assert.equal(app.el("scan-progress").textContent, "1 / 3");
-
-    await app.scanFrame(STREAM_FRAMES[0]);
-
-    assert.equal(app.el("scan-progress").textContent, "1 / 3", "모으던 것을 잃으면 안 된다");
-    assert.equal(app.el("scan-list").hidden, false, "조각 모드의 칩이 그대로 있어야 한다");
+  it("WASM 을 못 띄우면 카메라를 놓고 이유를 말한다", async () => {
+    const app = await boot({ decoderError: "메모리가 모자랍니다" });
+    await app.until(() => app.state() === "idle");
+    assert.equal(app.camera.stopped, 1);
+    assert.match(app.el("scan-error").textContent, /화면 코드를 풀 준비를 하지 못했습니다: 메모리가 모자랍니다/);
   });
 
-  it("스트림 모드에서는 칩 대신 막대만 쓴다", async () => {
-    // 순번을 채우는 방식이 아니라 "어느 장이 빠졌는지" 라는 개념 자체가 없다.
-    const app = await boot();
-    await app.scanFrame(STREAM_FRAMES[0]);
+  // ------------------------------------------------------------ 모으기
 
-    assert.equal(app.el("scan-list").hidden, true);
-    assert.equal(app.el("scan-bar").hidden, false);
-    assert.match(app.el("scan-progress").textContent, /^\d+%$/);
-    // 순서를 걱정하지 않아도 된다는 말은 이 모드에서 가장 자주 필요한 안내다.
-    assert.match(app.el("scan-status").textContent, /순서는 상관없습니다/);
+  it("묶음 하나짜리 결과는 받는 즉시 끝나고 카메라와 워커를 놓는다", async () => {
+    const app = await boot();
+    await app.receive(SMALL_SEGMENT);
+    await app.until(() => app.state() === "complete");
+
+    assert.equal(app.camera.stopped, 1, "카메라를 놓아야 한다");
+    assert.ok(app.log.some(([name]) => name === "pumpStop"));
+    assert.equal(app.decoder().closed, true, "워커(각 128 MiB)를 내려야 한다");
+    assert.equal(app.el("result-summary").textContent, "모두 받았습니다 — 900 B");
   });
 
-  it("스트림 진행을 퍼센트 하나로만 말하지 않는다", async () => {
-    // 픽스처는 1,000바이트 · 64바이트 블록 16개 (framesNeeded = 16 + 2 + 8 = 26).
+  it("뒤섞인 순서로 묶음을 모으고, 남은 묶음을 PC 에 옮겨 칠 수 있게 보여 준다", async () => {
     const app = await boot();
-    await app.scanFrame(STREAM_FRAMES[0]);
-    await app.scanFrame(STREAM_FRAMES[1]);
 
-    assert.match(app.el("scan-progress").textContent, /^\d+%$/);
-    // 퍼센트의 실체 — 블록 몇 개가 풀렸는지. 1 오르는 것이 눈에 보여야 한다.
-    assert.match(app.el("scan-total").textContent, /^블록 \d+ \/ 16$/);
+    await app.receive(SEGMENTS[2]);
+    assert.equal(app.el("scan-progress").textContent, "1 / 4");
+    // PC 의 '남은 묶음만 보내기' 칸이 이 표기를 그대로 받는다 (`src/main.js` 의 parsePageList).
+    assert.equal(app.el("scan-total").textContent, "남은 묶음 1~2, 4");
+    assert.equal(app.el("scan-status").textContent, "3번 묶음을 받았습니다 — 그대로 비추고 계세요");
 
-    const label = app.el("scan-bar-label");
-    assert.equal(label.hidden, false);
-    // 받은 프레임과 필요한 양, 그리고 크기. 총량 대비 어디쯤인지가 여기 다 있다.
-    assert.match(label.textContent, /^프레임 2 \/ 약 26장 · \d+ B \/ 1000 B$/);
-  });
-
-  it("복원이 서 있는 동안에도 받은 프레임 층은 자란다", async () => {
-    // **이 성질이 없으면 화면은 멈춘 것과 구별되지 않는다.** LT 복원은 마지막에 몰아서
-    // 일어나므로, 그 전까지 움직이는 표시가 하나는 있어야 한다.
-    const app = await boot();
-    const width = (hook) => Number.parseFloat(app.el(hook).style.width) || 0;
-
-    let stalledButMoving = false;
-    let lastFill = 0;
-    let lastLead = 0;
-
-    for (const frame of STREAM_FRAMES) {
-      await app.scanFrame(frame);
-      if (app.state() === "complete") break;
-      const fill = width("scan-bar-fill");
-      const lead = width("scan-bar-lead");
-      assert.ok(lead >= lastLead, `받은 프레임 층이 줄었다: ${lastLead} → ${lead}`);
-      assert.ok(lead >= fill, `옅은 층이 진짜 진행보다 뒤처지면 덮여 보이지 않는다`);
-      if (fill === lastFill && lead > lastLead) stalledButMoving = true;
-      lastFill = fill;
-      lastLead = lead;
-    }
-
-    assert.ok(stalledButMoving, "퍼센트가 서 있는 동안 자라는 층이 없다");
-  });
-
-  it("프레임이 끊기면 그 사실을 말한다", async () => {
-    // 계기는 1초마다 돈다. 3초 넘게 새 프레임이 없으면 그때부터 말한다 (app.js 의 STALL_MS).
-    const app = await boot();
-    await app.scanFrame(STREAM_FRAMES[0]);
-    assert.equal(app.el("scan-bar-note").hidden, false);
-
-    await app.wait(4200);
-    assert.match(app.el("scan-bar-note").textContent, /초째 새 프레임이 없습니다/);
-
-    // 같은 번호만 되풀이해 들어오면 원인이 다르다 — 심볼은 읽히는데 PC 가 안 넘어가고 있다.
-    await app.scanFrame(STREAM_FRAMES[0]);
-    await app.wait(1200);
-    assert.match(app.el("scan-bar-note").textContent, /같은 프레임만 들어옵니다/);
-  });
-
-  it("몇 장 안 남으면 PC 에 넣을 번호를 알려 준다", async () => {
-    // 마지막 몇 장을 놓쳐 한 바퀴를 다시 도는 것이 조각 모드에서 가장 오래 걸리는 구간이다.
-    // 데스크톱의 '놓친 장 부르기' 가 이 글자를 그대로 받는다.
-    const app = await boot();
-    const pieces = makePieces(BODY, 3);
-
-    await app.scan(pieces[0]);
-    // 이어진 번호는 범위로 접는다 — PC 쪽 입력칸이 같은 표기를 받는다.
-    assert.match(app.el("scan-status").textContent, /PC 에 넣을 번호: 2~3$/);
-
-    await app.scan(pieces[1]);
-    assert.match(app.el("scan-status").textContent, /PC 에 넣을 번호: 3$/);
-  });
-
-  it("스트림 도중에 다른 묶음이 섞이면 짚어 준다", async () => {
-    const app = await boot();
-    await app.scanFrame(STREAM_FRAMES[0]);
-
-    const other = Uint8Array.from(STREAM_FRAMES[1]);
-    other[4] ^= 0xff; // 지문 한 바이트
-    await app.scanFrame(other);
-
-    assert.match(app.el("scan-status").textContent, /다른 묶음/);
-  });
-
-  it("조각이 적으면 칩을 그대로 쓴다", async () => {
-    const app = await boot();
-    await app.scan(makePieces(BODY, 3)[0]);
+    const chips = [...app.el("scan-list").children];
     assert.equal(app.el("scan-list").hidden, false);
-    assert.equal(app.el("scan-bar").hidden, true);
+    assert.deepEqual(chips.map((c) => c.dataset.got), ["false", "false", "true", "false"]);
+    assert.equal(chips[2].getAttribute("aria-label"), "3번 묶음 받음");
+
+    await app.receive(SEGMENTS[0]);
+    await app.receive(SEGMENTS[3]);
+    assert.equal(app.el("scan-total").textContent, "남은 묶음 2");
+    assert.equal(app.state(), "scanning");
+
+    await app.receive(SEGMENTS[1]);
+    await app.until(() => app.state() === "complete");
+    assert.equal(app.el("result-summary").textContent, "모두 받았습니다 — 1000 B (묶음 4개)");
   });
 
-  it("같은 장을 계속 비춰도 화면이 흔들리지 않는다", async () => {
+  it("같은 묶음이 다시 와도 화면이 흔들리지 않는다", async () => {
     const app = await boot();
-    const pieces = makePieces(BODY, 3);
-
-    await app.scan(pieces[0]);
+    await app.receive(SEGMENTS[0]);
     const status = app.el("scan-status").textContent;
+    const buzzes = app.log.filter(([name]) => name === "buzz").length;
 
-    for (let at = 0; at < 10; at += 1) await app.scan(pieces[0]);
+    for (let at = 0; at < 5; at += 1) await app.receive(SEGMENTS[0]);
 
-    assert.equal(app.el("scan-progress").textContent, "1 / 3");
+    assert.equal(app.el("scan-progress").textContent, "1 / 4");
     assert.equal(app.el("scan-status").textContent, status, "중복은 문구도 바꾸지 않는다");
+    assert.equal(app.log.filter(([name]) => name === "buzz").length, buzzes, "진동하지 않는다");
   });
 
-  it("낯선 QR 은 알려 주기만 하고 모아 둔 것을 건드리지 않는다", async () => {
+  it("Packer 묶음이 아니면 알려 주기만 하고 모아 둔 것을 건드리지 않는다", async () => {
     const app = await boot();
-    const pieces = makePieces(BODY, 3);
+    await app.receive(SEGMENTS[0]);
+    await app.receive(new TextEncoder().encode("https://example.com/".repeat(10)));
 
-    await app.scan(pieces[0]);
-    await app.scan("https://example.com");
-
-    assert.equal(app.el("scan-status").textContent, "Packer 가 만든 QR 이 아닙니다.");
-    assert.equal(app.el("scan-progress").textContent, "1 / 3");
+    assert.equal(app.el("scan-status").textContent, "Packer 가 보낸 코드가 아닙니다.");
+    assert.equal(app.el("scan-status").dataset.tone, "warn");
+    assert.equal(app.el("scan-progress").textContent, "1 / 4");
     assert.equal(app.state(), "scanning");
   });
 
-  it("다른 묶음이 섞이면 짚어 준다", async () => {
+  it("손상된 묶음은 수신기가 잊게 해서 다시 받는다", async () => {
     const app = await boot();
-    await app.scan(makePieces(BODY, 3)[0]); // per = 16
-    await app.scan(makePieces("A".repeat(120), 3)[1]); // per = 40
+    const bad = SEGMENTS[1].bytes.slice();
+    bad[120] ^= 0xff;
+    await app.receive(bad, 77);
 
-    assert.match(app.el("scan-status").textContent, /다른 묶음/);
-    assert.equal(app.el("scan-progress").textContent, "1 / 3");
+    assert.deepEqual(app.decoder().forgotten, [77]);
+    assert.match(app.el("scan-status").textContent, /같은 묶음을 다시 받습니다/);
+    assert.equal(app.el("scan-progress").textContent, "0%", "아무것도 받지 않은 것이다");
   });
 
-  it("rawValue 가 비는 기기에서도 bytes 로 읽는다", async () => {
+  it("다른 결과의 묶음은 섞지 않고, 원하면 그 결과로 새로 받는다", async () => {
     const app = await boot();
-    await app.scanBytes(makePieces(BODY, 3)[0]);
-    assert.equal(app.el("scan-progress").textContent, "1 / 3");
+    await app.receive(SEGMENTS[0]);
+    assert.equal(app.el("scan-restart").hidden, true);
+
+    await app.receive(SMALL_SEGMENT);
+    assert.match(app.el("scan-status").textContent, /다른 결과의 묶음입니다 \(지문 [0-9a-f]{16}\)/);
+    assert.equal(app.el("scan-progress").textContent, "1 / 4", "받던 것을 잃으면 안 된다");
+    assert.equal(app.el("scan-restart").hidden, false);
+
+    // 방금 들어온 묶음을 버리지 않고 첫 묶음으로 쓴다 — 그것 하나로 끝나는 결과다.
+    await app.click("scan-restart");
+    await app.until(() => app.state() === "complete");
+    assert.equal(app.el("result-summary").textContent, "모두 받았습니다 — 900 B");
+    await app.click("scan-save");
+    assert.equal(app.written[0].data, armored(SMALL));
   });
 
-  it("뒤섞인 순서로 다 모으면 카메라를 끄고 결과로 넘어간다", async () => {
-    const app = await boot();
-    const [first, second, third] = makePieces(BODY, 3);
+  // ------------------------------------------------------------ 진행 표시
 
-    await app.scan(third);
-    await app.scan(first);
+  it("첫 묶음을 받는 동안에는 퍼센트와 크기를 말한다", async () => {
+    const app = await boot();
+    await app.progress({
+      current: 5,
+      fresh: 30,
+      partials: [{ id: 5, encodeId: SEGMENTS[0].encodeId, size: 400, progress: 0.42 }],
+    });
+
+    assert.equal(app.el("scan-progress").textContent, "42%");
+    assert.match(app.el("scan-total").textContent, /^첫 묶음을 받는 중/);
+    assert.equal(app.el("scan-bar-label").textContent, "받는 중 42% · 약 400 B");
+    assert.equal(app.el("scan-bar").getAttribute("aria-valuenow"), "42");
+    assert.equal(app.el("scan-bar-fill").style.width, "42%");
+  });
+
+  it("묶음 수를 알고 나면 지금 받는 묶음의 번호를 말하고 칩에 표시한다", async () => {
+    const app = await boot();
+    await app.receive(SEGMENTS[0]);
+    await app.progress({
+      current: 9,
+      partials: [{ id: 9, encodeId: SEGMENTS[2].encodeId, size: 396, progress: 0.25 }],
+    });
+
+    assert.equal(app.el("scan-progress").textContent, "1 / 4");
+    assert.equal(app.el("scan-bar-label").textContent, "3번 묶음 받는 중 25% · 약 396 B");
+    const chips = [...app.el("scan-list").children];
+    assert.equal(chips[2].dataset.active, "true");
+    assert.equal(chips[2].getAttribute("aria-label"), "3번 묶음 받는 중");
+    assert.equal(chips[1].dataset.active, undefined);
+  });
+
+  it("다른 결과의 진행이나 이미 받은 묶음의 진행은 보이지 않는다", async () => {
+    const app = await boot();
+    await app.receive(SEGMENTS[0]);
+    await app.progress({
+      current: 3,
+      partials: [
+        { id: 3, encodeId: SEGMENTS[0].encodeId, size: 396, progress: 0.9 }, // 이미 받은 묶음
+        { id: 4, encodeId: (SEGMENTS[3].encodeId + 3) & 0x7f, size: 396, progress: 0.8 }, // 범위 밖
+      ],
+    });
+    assert.equal(app.el("scan-bar-label").textContent, "화면 코드를 찾는 중…");
+    assert.equal(app.el("scan-bar-fill").style.width, "0%");
+  });
+
+  it("진행이 오르는 동안에는 이 묶음의 남은 시간을 말한다", async () => {
+    // 계기는 1초마다 돈다. 1초에 0.2 씩 오르면 0.6 에서 남은 시간은 약 2초 — 십 초 단위로 끊는다.
+    const app = await boot();
+    const partial = { id: 1, encodeId: SEGMENTS[0].encodeId, size: 396, progress: 0.1 };
+    await app.progress({ current: 1, fresh: 10, partials: [partial] });
+    const bump = setInterval(() => {
+      const fake = app.decoder();
+      fake.stats.fresh += 10;
+      fake.stats.partials = [{ ...partial, progress: Math.min(0.9, fake.stats.partials[0].progress + 0.05) }];
+    }, 250);
+    try {
+      await app.until(() => /이 묶음 남은 시간 약 \d+초/.test(app.el("scan-bar-note").textContent), 4000);
+    } finally {
+      clearInterval(bump);
+    }
+    assert.equal(app.el("scan-bar-note").hidden, false);
+  });
+
+  it("진행이 서면 왜 서 있는지 가려서 말한다", async () => {
+    // 3초 넘게 새 청크가 없으면 말하기 시작한다 (app.js 의 STALL_MS). 원인마다 할 일이 다르다.
+    const app = await boot();
+    await app.receive(SEGMENTS[0]);
+
+    // 아무것도 안 보인다.
+    await app.until(() => /초째 화면 코드가 보이지 않습니다/.test(app.el("scan-bar-note").textContent), 6000);
+
+    // 코드는 보이는데 읽히지 않는다.
+    let bump = setInterval(() => {
+      app.decoder().stats.found += 1;
+    }, 200);
+    try {
+      await app.until(() => /코드가 읽히지 않습니다/.test(app.el("scan-bar-note").textContent), 3000);
+    } finally {
+      clearInterval(bump);
+    }
+
+    // 읽히는데 이미 받은 묶음이다 — PC 에서 넘겨야 한다. 남은 번호를 함께 준다.
+    bump = setInterval(() => {
+      app.decoder().stats.found += 1;
+      app.decoder().stats.stale += 12;
+    }, 200);
+    try {
+      await app.until(() => /이미 받은 묶음이 비치고 있습니다/.test(app.el("scan-bar-note").textContent), 3000);
+    } finally {
+      clearInterval(bump);
+    }
+    assert.match(app.el("scan-bar-note").textContent, /\(남은 묶음 2~4\)$/);
+  });
+
+  // ------------------------------------------------------------ 멈추기·이어 가기
+
+  it("중단하면 카메라와 워커를 놓고 처음 화면으로 돌아간다 — 받은 묶음은 남긴다", async () => {
+    const app = await boot();
+    await app.receive(SEGMENTS[0]);
+    await app.click("scan-stop");
+    await app.settle();
+
+    assert.equal(app.state(), "idle");
+    assert.equal(app.camera.stopped, 1);
+    assert.equal(app.decoder().closed, true);
+
+    await app.click("scan-start");
     assert.equal(app.state(), "scanning");
-
-    await app.scan(second);
-    assert.equal(app.state(), "complete");
-    assert.ok(app.log.some(([name]) => name === "stopScan"), "카메라를 놓아야 한다");
-    assert.match(app.el("result-summary").textContent, /^3장을 모두 읽어 105자/);
+    assert.equal(app.decoders.length, 2, "워커는 새로 띄운다");
+    assert.equal(app.el("scan-progress").textContent, "1 / 4", "받은 묶음은 그대로다");
   });
+
+  it("앱이 가려지면 카메라만 놓고, 돌아오면 같은 워커로 이어 받는다", async () => {
+    const app = await boot();
+    await app.visible(false);
+    assert.equal(app.camera.stopped, 1);
+    assert.equal(app.decoder().closed, false, "받던 묶음의 진행은 워커 안에 있다");
+
+    await app.visible(true);
+    assert.equal(app.state(), "scanning");
+    assert.equal(app.camera.opened, 2);
+    assert.equal(app.decoders.length, 1, "워커를 새로 띄우지 않는다");
+  });
+
+  // ------------------------------------------------------------ 결과
 
   it("저장하면 wrap_single_line 과 같은 텍스트가 나간다", async () => {
     const app = await boot();
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
 
     await app.click("scan-save");
 
@@ -475,24 +596,37 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
     assert.match(file.path, /^packer-\d{8}-\d{6}\.txt$/);
     assert.equal(file.directory, "DOCUMENTS");
     assert.equal(file.encoding, "utf8");
-    // 순서 표시를 떼고 합친 결과가 `armor::wrap_single_line()` 과 바이트 단위로 같아야 한다.
-    assert.equal(file.data, `${BEGIN}\n${BODY}\n${END}\n`);
-    assert.ok(!file.data.includes("#"));
+    // 받은 바이트를 armor 로 감싼 결과가 `armor::wrap_single_line()` 과 바이트 단위로 같아야 한다.
+    assert.equal(file.data, armored(SOURCE));
     // 어디에 저장됐는지 반드시 알려 준다.
     assert.match(app.el("result-note").textContent, /^저장했습니다 — file:\/\/\/DOCUMENTS\/packer-/);
     // 입력칸에 보이던 이름 그대로 나가야 한다.
     assert.equal(app.el("save-name").value, file.path);
   });
 
+  it("큰 결과는 텍스트를 통째로 만들지 않고 나눠 쓰지만, 이으면 같다", async () => {
+    const big = Uint8Array.from({ length: 600_003 }, (_, i) => (i * 7 + (i >> 8)) % 256);
+    const app = await boot();
+    await receiveAll(app, envelopes(big, 300_000));
+
+    await app.click("scan-save");
+    await app.until(() => /^저장했습니다/.test(app.el("result-note").textContent));
+
+    assert.equal(app.written.length, 1);
+    assert.ok(app.appended.length >= 1, "나눠 써야 한다");
+    const text = app.written[0].data + app.appended.map((a) => a.data).join("");
+    assert.equal(text, armored(big));
+  });
+
   it("완료 화면에 기본 파일 이름이 미리 채워진다", async () => {
     const app = await boot();
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
     assert.match(app.el("save-name").value, /^packer-\d{8}-\d{6}\.txt$/);
   });
 
   it("이름을 고치면 그 이름으로 나간다", async () => {
     const app = await boot();
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
 
     app.el("save-name").value = "내 결과";
     await app.click("scan-save");
@@ -503,7 +637,7 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
   it("쓸 수 없는 글자는 저장하기 전에 고쳐서 보여 준다", async () => {
     // 조용히 고치면 나중에 파일을 못 찾는다. 입력칸에 되돌려 적는다.
     const app = await boot();
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
 
     app.el("save-name").value = "a/b: c";
     await app.click("scan-save");
@@ -515,7 +649,7 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
   it("문서 폴더에 못 쓰면 다음 폴더로 내려가고 그 사실을 말해 준다", async () => {
     // 안드로이드 10 이하가 실제로 이 길로 온다.
     const app = await boot({ failWrite: ["DOCUMENTS"] });
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
 
     await app.click("scan-save");
 
@@ -525,12 +659,13 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
 
   it("보내기는 캐시에 쓴 파일을 공유 시트로 넘긴다", async () => {
     const app = await boot({ activityType: "com.sec.android.app.myfiles" });
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
 
     assert.equal(app.el("scan-share").hidden, false);
     await app.click("scan-share");
 
     assert.equal(app.written[0].directory, "CACHE");
+    assert.equal(app.written[0].data, armored(SOURCE));
     assert.equal(app.shared.length, 1);
     assert.deepEqual(app.shared[0].files, [`file:///CACHE/${app.written[0].path}`]);
     assert.match(app.el("result-note").textContent, /^보냈습니다 \(com\.sec/);
@@ -539,7 +674,7 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
   it("앱을 고르는 동안에는 막대가 돌지 않는다", async () => {
     // 시트 뒤에서 도는 막대는 "진행 중" 이라는 또 다른 거짓말이다.
     const app = await boot({ slowWriteMs: BUSY_DELAY_MS + 150 });
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
 
     app.press("scan-share");
     await app.wait(BUSY_DELAY_MS + 60);
@@ -552,7 +687,7 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
 
   it("보내기를 취소하면 취소했다고만 말한다", async () => {
     const app = await boot({ shareError: "Share canceled" });
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
 
     await app.click("scan-share");
 
@@ -560,26 +695,26 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
   });
 
   it("공유를 못 쓰는 기기에서는 보내기 버튼을 감춘다", async () => {
-    // 뜻 없는 조작 도구는 잠그기보다 감춘다 (scan-torch 와 같은 규칙).
+    // 뜻 없는 조작 도구는 잠그기보다 감춘다.
     const app = await boot({ share: false });
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
     assert.equal(app.el("scan-share").hidden, true);
   });
 
   it("안내 문구는 플랫폼에 맞춘다", async () => {
     const ios = await boot({ platform: "ios" });
-    for (const piece of makePieces(BODY, 3)) await ios.scan(piece);
+    await receiveAll(ios);
     assert.match(ios.el("save-hint").textContent, /파일에 저장/);
 
     const android = await boot({ platform: "android" });
-    for (const piece of makePieces(BODY, 3)) await android.scan(piece);
+    await receiveAll(android);
     assert.match(android.el("save-hint").textContent, /고른 앱이 정합니다/);
   });
 
   it("빨리 끝나는 저장에서는 진행 막대가 아예 보이지 않는다", async () => {
-    // 밀리초짜리 작업에 막대를 띄우는 것은 거짓말이다. 16장 규모에서는 늘 이쪽이어야 한다.
+    // 밀리초짜리 작업에 막대를 띄우는 것은 거짓말이다. 작은 결과에서는 늘 이쪽이어야 한다.
     const app = await boot();
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
 
     await app.click("scan-save");
     assert.equal(app.el("export-progress").hidden, true);
@@ -591,7 +726,7 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
 
   it("오래 걸리는 저장에서는 막대가 뜨고, 다 되면 거둔다", async () => {
     const app = await boot({ slowWriteMs: BUSY_DELAY_MS + 150 });
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
 
     app.press("scan-save");
     await app.wait(BUSY_DELAY_MS + 60);
@@ -610,7 +745,7 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
 
   it("저장하는 동안에는 두 버튼을 함께 잠근다", async () => {
     const app = await boot({ slowWriteMs: BUSY_DELAY_MS + 150 });
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
 
     app.press("scan-save");
     await app.settle();
@@ -622,33 +757,24 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
     assert.equal(app.el("scan-share").disabled, false);
   });
 
-  it("다시 모으기를 누르면 처음 상태로 돌아가 스캔을 재개한다", async () => {
+  it("새로 받기를 누르면 처음 상태로 돌아가 다시 받는다", async () => {
     const app = await boot();
-    for (const piece of makePieces(BODY, 3)) await app.scan(piece);
+    await receiveAll(app);
     assert.equal(app.state(), "complete");
 
     await app.click("scan-reset");
 
     assert.equal(app.state(), "scanning");
-    assert.equal(app.el("scan-progress").textContent, "0 / ?");
+    assert.equal(app.el("scan-progress").textContent, "0%");
     assert.equal(app.el("scan-list").children.length, 0);
+    assert.equal(app.decoders.length, 2, "워커를 새로 띄운다 — 앞 결과의 기억을 들고 가지 않는다");
+
+    // 앞의 것과 다른 결과도 섞임 없이 받는다.
+    await app.receive(SMALL_SEGMENT);
+    await app.until(() => app.state() === "complete");
+    assert.equal(app.el("result-summary").textContent, "모두 받았습니다 — 900 B");
   });
 
-  it("손전등은 기본이 꺼짐이고 토글로 켠다", async () => {
-    const app = await boot();
-    // 모니터를 비추면 반사가 심해지므로 자동으로 켜지 않는다.
-    assert.ok(!app.log.some(([name]) => name === "enableTorch"));
-    assert.equal(app.el("scan-torch").hidden, false);
-
-    await app.click("scan-torch");
-    assert.ok(app.log.some(([name]) => name === "enableTorch"));
-    assert.equal(app.el("scan-torch").textContent, "손전등 끄기");
-  });
-
-  it("손전등을 못 쓰는 기기에서는 버튼을 감춘다", async () => {
-    const app = await boot({ torch: false });
-    assert.equal(app.el("scan-torch").hidden, true);
-  });
   // ------------------------------------------------------------ 풀어서 저장
 
   it("풀어서 저장은 고르는 기능이다 — 기본은 꺼짐이고 저장은 예전처럼 .txt 를 쓴다", async () => {
@@ -661,9 +787,12 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
     assert.equal(app.el("scan-save").textContent, "이 기기에 저장");
 
     await app.click("scan-save");
+    await app.until(() => /^저장했습니다/.test(app.el("result-note").textContent));
     const files = app.memory.list("DOCUMENTS");
     assert.equal(files.length, 1);
     assert.match(files[0], /^packer-\d{8}-\d{6}\.txt$/);
+    // 받은 컨테이너를 다시 armor 로 감싼 것이 묶을 때의 armor 와 같다.
+    assert.equal(new TextDecoder().decode(app.memory.read("DOCUMENTS", files[0])), unpackGolden.armor);
   });
 
   it("고르면 암호와 폴더 칸이 나오고 버튼이 하는 일을 말한다", async () => {
@@ -765,7 +894,7 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
     assert.match(app.el("unpack-hint").textContent, /'파일' 앱의 내 iPhone → Packer Scanner → Packer/);
   });
 
-  it("다시 모으기를 누르면 고른 것과 암호를 되돌린다", async () => {
+  it("새로 받기를 누르면 고른 것과 암호를 되돌린다", async () => {
     const app = await boot({ memfs: true });
     await collectGolden(app);
     await app.check("unpack-toggle", true);
@@ -776,4 +905,8 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
     assert.equal(app.el("unpack-key").value, "");
     assert.equal(app.el("scan-save").textContent, "이 기기에 저장");
   });
+});
+
+process.on("exit", () => {
+  if (originalNavigator) Object.defineProperty(globalThis, "navigator", originalNavigator);
 });

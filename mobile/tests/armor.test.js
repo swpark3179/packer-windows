@@ -5,14 +5,13 @@
 // **의존성이 없어서 `npm install` 없이도 돌아간다.**
 //
 // 지켜야 하는 계약은 하나다: 결과가 Rust 의 `armor::wrap_single_line()` 과 **바이트 단위로
-// 같다.** 그래야 스트림 모드가 내놓는 `.txt` 가 조각 모드의 것과 구별되지 않고, PC 의 풀기
-// 탭이 두 경우를 똑같이 받는다.
+// 같다.** 그래야 폰이 저장한 `.txt` 를 PC 의 풀기 탭이 PC 가 저장한 것과 똑같이 받는다.
 
 import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { describe, it } from "node:test";
 
-import { BEGIN_MARKER, END_MARKER, armorFromBytes } from "../www/armor.js";
+import { BEGIN_MARKER, END_MARKER, armorFromBytes, armorLength, armorText } from "../www/armor.js";
 
 /// 참조 구현. Node 의 Base64 는 표준이라 이것과 어긋나면 우리 쪽이 틀린 것이다.
 const reference = (bytes) =>
@@ -69,5 +68,35 @@ describe("armorFromBytes", () => {
       last = done;
     }
     assert.deepEqual(ticks.at(-1), [payload.length, payload.length]);
+  });
+});
+
+describe("armorText — 나눠 내놓기", () => {
+  it("조각을 이으면 표준 Base64 와 같고, 길이를 미리 정확히 안다", () => {
+    for (const len of [0, 1, 2, 3, 299, 300, 301, 3000, 3001, 3002]) {
+      for (const step of [3, 300, 384 * 1024]) {
+        const source = armorText(bytes(len), step);
+        const text = [...source.chunks()].join("");
+        assert.equal(text, reference(bytes(len)), `len=${len} step=${step}`);
+        assert.equal(source.length, text.length);
+        assert.equal(armorLength(len), text.length);
+      }
+    }
+  });
+
+  it("조각 경계에 채움(=)이 끼지 않는다 — 마지막 조각만 채운다", () => {
+    const chunks = [...armorText(bytes(1001), 300).chunks()];
+    assert.ok(chunks.length > 3);
+    for (const chunk of chunks.slice(0, -1)) assert.ok(!chunk.includes("="), chunk.slice(-8));
+  });
+
+  it("조각 크기는 3의 배수로 맞춘다", () => {
+    const text = [...armorText(bytes(1000), 100).chunks()].join("");
+    assert.equal(text, reference(bytes(1000)));
+  });
+
+  it("다시 불러도 같은 조각을 낸다", () => {
+    const source = armorText(bytes(5000), 600);
+    assert.deepEqual([...source.chunks()], [...source.chunks()]);
   });
 });
