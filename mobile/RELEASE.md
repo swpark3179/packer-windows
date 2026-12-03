@@ -161,8 +161,9 @@ Play Console 왼쪽 **정책 및 프로그램 → 앱 콘텐츠**. 개인정보�
 Play Console 의 출시 버튼이 잠긴다. API 로 올릴 때는 커밋이 거절되거나, 반영은 되지만
 '검토를 위해 전송' 을 사람이 눌러야 하는 상태로 남는다 (5절의 '올린 뒤에 확인할 것').
 
-이 앱은 네트워크를 전혀 쓰지 않고, 카메라 영상은 화면 안에서 디코딩만 되고 기기 밖으로 나가지
-않는다. 저장하는 것은 사용자가 직접 만든 `.txt` 하나뿐이다. **다만 데이터 보안 양식은 법적
+이 앱은 네트워크를 전혀 쓰지 않고, 카메라 영상은 앱 안에서(WebView 의 WASM 디코더로) 디코딩만 되고
+기기 밖으로 나가지 않는다. 예전 판과 달리 Google ML Kit 를 쓰지 않으므로 모델을 내려받는 일도
+없다. 저장하는 것은 사용자가 고른 `.txt` 하나, 또는 **풀어서 저장** 을 골랐을 때 원래 파일뿐이다. **다만 데이터 보안 양식은 법적
 신고 내용이므로 직접 확인하고 답한다.**
 
 ### 2-4. 서비스 계정 (API 자격 증명)
@@ -349,7 +350,7 @@ Team ID 만 secret 이 아니라 변수인 이유: 비밀이 아니고, secret �
 
 App Store Connect 가 **수출 규정 준수**(Export Compliance)를 묻는다. 답하지 않으면 빌드가
 테스터에게 가지 않는다. 이 앱은 자기가 암호화를 하지 않는다 — 암호화는 데스크톱 Packer 가 하고,
-앱은 이미 암호화된 텍스트를 QR 로 모아 그대로 저장할 뿐이다. 네트워크 통신도 없다.
+앱은 이미 암호화된 결과를 화면 코드로 받아 그대로 저장할 뿐이다. 네트워크 통신도 없다.
 
 매 빌드마다 묻는 것이 번거로우면 `Info.plist` 에
 `ITSAppUsesNonExemptEncryption = false` 를 넣어 두면 질문이 사라진다. `ios/` 는 매번 새로
@@ -398,7 +399,6 @@ TestFlight **내부 테스터**(팀 구성원)는 처리가 끝나면 바로 받
 | `SDK version issue. This app was built with the iOS 18.5 SDK. All iOS and iPadOS apps must be built with the iOS 26 SDK or later` (409) | 낡은 Xcode 로 빌드됐다. **러너 이미지를 못박아도 Xcode 판본은 못박히지 않는다** — 이미지에는 Xcode 가 여러 벌 들어 있고 기본 선택본이 가장 새 판본이 아닐 수 있다(macos-15 의 기본값은 Xcode 26.x 를 담고도 16.4 였다). 워크플로의 `Xcode 고르기` 스텝이 iOS SDK 가 `MIN_IOS_SDK_MAJOR` 이상인 가장 새 Xcode 를 골라 이 상황을 막는다. 이 오류가 다시 났다면 Apple 이 요구 판본을 올린 것이니 워크플로 env 의 `MIN_IOS_SDK_MAJOR` 를 올린다 |
 | `iOS 26 SDK 이상을 담은 Xcode 를 러너에서 찾지 못했습니다` | 위 스텝이 **빌드를 시작하기 전에** 막아 세운 것이다 (업로드에서 30분 뒤에 죽는 것보다 낫다). 러너 이미지에 그만한 Xcode 가 없다는 뜻이니 `runs-on` 을 더 새 macOS 이미지로 올린다. 어떤 Xcode 가 있는지는 그 스텝 로그가 판본별 SDK 와 함께 찍어 둔다 |
 | `pod install` 이 podspec 을 못 찾는다 | `mobile/ios/App` 에서 `pod install --repo-update` 를 직접 돌려 본다. 그래도 안 되면 플러그인 버전이 CocoaPods 트렁크에 아직 없는지 확인한다 |
-| `could not find compatible versions for pod "GoogleMLKit/BarcodeScanning"` … `required a higher minimum deployment target` | Podfile 의 배포 타깃이 GoogleMLKit 이 요구하는 값보다 낮다. `npm run add:ios` 가 15.5 로 올려 주므로, 이 오류가 났다면 `npx cap add ios` 를 손으로 썼거나 플러그인이 더 높은 값을 요구하도록 올라간 것이다. 후자면 `mobile/scripts/patch-native.mjs` 의 `IOS_DEPLOYMENT_TARGET` 을 올린다 |
 
 ## 7. 버전 · 빌드 번호 · 갱신 주기
 
@@ -424,3 +424,22 @@ Play 에 **손으로** 올린 첫 AAB 도 어느 실행에서 나온 것이므�
 | 키스토어 | 없음 — **영구 보관** |
 | 러너 이미지 · Xcode | Apple 이 업로드에 요구하는 최소 SDK 를 올릴 때 (새 iOS 가 나오고 이듬해쯤). 워크플로 env 의 `MIN_IOS_SDK_MAJOR` 를 올리고, `Xcode 고르기` 가 그만한 Xcode 를 못 찾으면 `runs-on` 도 더 새 이미지로 올린다 |
 | `@capacitor/android` | Play 가 요구하는 **타겟 API 레벨**이 오를 때 (매년 8월경). `targetSdkVersion` 은 Capacitor 안드로이드 템플릿에서 온다 — 지금은 36 이라 여유가 있다. Play 가 거절하면 `npm update @capacitor/android` 로 올린다 |
+
+## 8. 오픈소스 고지
+
+앱 안에 남의 코드가 두 덩어리 들어 있고, 둘 다 **원본을 고치지 않고** `mobile/www/vendor/` 에
+옮겨 둔 것이다. 고지 파일도 함께 앱에 실린다 (`www/` 가 통째로 번들에 들어간다).
+
+| 무엇 | 라이선스 | 앱에 실리는 고지 |
+| --- | --- | --- |
+| libcimbar v0.6.9 (화면 코드 디코더 wasm + 글루) | MPL-2.0 | `vendor/cimbar/LICENSE` · `NOTICE.md` (소스 위치 · 커밋 · 해시) |
+| ↳ wasm 안에 링크된 wirehair · zstd · libcorrect · OpenCV 등 | BSD-3 · BSD · Apache-2.0 · MIT | `vendor/cimbar/THIRD_PARTY.md` |
+| fzstd 0.1.1 (풀어서 저장의 zstd) | MIT | `vendor/fzstd.LICENSE` |
+
+MPL-2.0 은 **파일 단위**라 이 앱의 나머지 코드를 공개할 의무는 생기지 않는다. 대신 실행 형태로
+배포할 때 받는 사람에게 해당 파일의 소스를 얻는 방법을 알려야 하고, `NOTICE.md` 가 upstream 릴리스와
+커밋을 적어 그 일을 한다. 그 파일들을 고치게 되면 고친 소스도 같은 조건으로 내놓아야 하므로, 지금처럼
+**고치지 않고 갈아 끼우는** 원칙을 지킨다.
+
+스토어의 앱 설명이나 앱 안에 라이선스 화면은 아직 없다. 법무 검토에서 화면 고지를 요구하면
+결과 화면 아래쪽에 이 세 파일을 여는 링크를 두는 것으로 충분하다 — 파일은 이미 번들에 있다.

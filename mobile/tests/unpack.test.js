@@ -125,8 +125,8 @@ describe("풀기 — 골든 픽스처", () => {
     assert.equal(sink.files.size, golden.entries.filter((e) => e.kind === "file").length);
   });
 
-  it("스트림 모드가 복원한 바이트를 그대로 받아도 같다", async () => {
-    // 스트림 모드는 Base64 를 벗긴 원시 바이트를 들고 있다. 다시 감쌌다 벗길 이유가 없다.
+  it("화면 코드로 받은 원시 바이트를 그대로 받아도 같다", async () => {
+    // 화면 코드로 받은 컨테이너는 Base64 를 벗긴 원시 바이트다. 다시 감쌌다 벗길 이유가 없다.
     const sink = memorySink();
     const report = await unpack({ source: bytesFromArmor(golden.armor), sink });
     assert.equal(report.fileCount, golden.report.fileCount);
