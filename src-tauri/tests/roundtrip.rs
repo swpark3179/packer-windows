@@ -8,9 +8,7 @@ use std::path::{Path, PathBuf};
 
 use packer_lib::archive::scan_text;
 use packer_lib::archive::Tick;
-use packer_lib::commands::{
-    pack_scan_with_qr, pack_to_file, pack_to_file_with_qr, unpack_to_dir, ContainerSource,
-};
+use packer_lib::commands::{pack_scan, pack_to_file, unpack_to_dir, ContainerSource};
 use packer_lib::error::Error;
 
 fn write_file(path: &Path, contents: &[u8]) {
@@ -165,7 +163,7 @@ fn packs_text_typed_into_the_window_without_touching_the_disk() {
     assert_eq!(scan.file_count, 1);
     assert_eq!(scan.dir_count, 0);
 
-    let (packed, _) = pack_scan_with_qr(scan, key, &container, &mut silent).unwrap();
+    let packed = pack_scan(scan, key, &container, &mut silent).unwrap();
     assert_eq!(packed.file_count, 1);
     assert!(packed.changed.is_empty(), "{:?}", packed.changed);
 
@@ -697,13 +695,6 @@ fn display_scale(png_modules: usize) -> usize {
     (560 / png_modules).clamp(3, 10)
 }
 
-/// 나눔에서 모든 조각을 그려 낸다.
-///
-/// 앱은 뷰어가 장을 넘길 때마다 한 장씩 그리지만(`qr_piece`), 테스트는 전부를 봐야 한다.
-fn all_pieces(plan: &packer_lib::qr::QrPlan) -> Vec<packer_lib::qr::QrImage> {
-    (1..=plan.total()).map(|i| plan.image(i).unwrap()).collect()
-}
-
 /// Base64 PNG → 8비트 회색조 → 화면 배율로 확대 → QR 디코드.
 fn decode_qr_png(png_base64: &str) -> String {
     use base64::Engine as _;
@@ -758,66 +749,83 @@ fn build_small_tree(root: &Path) {
     );
 }
 
-/// 이 기능이 실제로 약속을 지키는지 — 화면의 그림을 폰으로 찍어 이어 붙이면 파일이 돌아온다.
+/// 작은 묶음은 기본 카메라로 읽을 QR 한 장이 함께 나온다. 찍어서 붙여넣으면 그대로 풀린다.
 ///
 /// 그림을 눈으로 확인할 수 없으니 PNG 를 되읽어 QR 디코더에 넣고, 나온 문자열을 붙여넣기
-/// 경로(`ContainerSource::Text`)에 그대로 넘겨 원본과 바이트까지 같은지 본다. 이 테스트가
-/// 통과하면 인코딩·여백·조각 나눔·`#` 주석 규칙·리더 관용성이 모두 동시에 맞다는 뜻이다.
+/// 경로(`ContainerSource::Text`)에 그대로 넘겨 원본과 바이트까지 같은지 본다.
 #[test]
-fn qr_pieces_round_trip_through_a_real_decoder() {
+fn a_small_bundle_fits_in_a_single_symbol() {
+    let work = tempfile::tempdir().unwrap();
+    let source = work.path().join("메모.txt");
+    write_file(&source, "회의 시간 3시로 변경\n장소는 그대로\n".as_bytes());
+
+    let container = work.path().join("bundle.txt");
+    let key = "한 장이면 충분";
+    let packed = pack_to_file(std::slice::from_ref(&source), key, &container, &mut silent).unwrap();
+
+    let image = packed
+        .qr_single
+        .as_ref()
+        .expect("작은 메모는 한 장에 담겨야 한다");
+    let dest = work.path().join("복원");
+    let pasted = decode_qr_png(&image.png_base64);
+    unpack_to_dir(&from_text(&pasted), key, &dest, &mut silent).unwrap();
+    assert_eq!(
+        fs::read(dest.join("메모.txt")).unwrap(),
+        fs::read(&source).unwrap()
+    );
+}
+
+/// 한 장에 들어가지 않으면 QR 은 비워 둔다 — 조각으로 나누지 않는다. 그 크기는 화면 전송(cimbar)이
+/// 맡는다. 묶기 자체는 성공이다.
+#[test]
+fn no_qr_when_one_symbol_is_not_enough() {
     let work = tempfile::tempdir().unwrap();
     let source = work.path().join("원본");
     build_small_tree(&source);
-    // 한 심볼을 넘겨 조각 나눔 경로까지 밟게 한다. 압축이 거의 안 되는 데이터라야 한다.
     write_file(&source.join("noise.bin"), &incompressible(6000));
 
     let container = work.path().join("bundle.txt");
-    let key = "열려라 참깨 2026!";
-    let (packed, plan) =
-        pack_to_file_with_qr(std::slice::from_ref(&source), key, &container, &mut silent).unwrap();
+    let packed =
+        pack_to_file(std::slice::from_ref(&source), "키", &container, &mut silent).unwrap();
+    assert!(packed.qr_single.is_none());
+    assert!(packed.container_bytes > 0);
+    assert!(packed.preview.is_some(), "텍스트는 정상으로 나와야 한다");
+}
 
-    let images = all_pieces(plan.as_ref().expect("이 크기는 QR 로 나와야 한다"));
-    assert!(!packed.qr_omitted);
-    // 요약과 실제 그림이 어긋나면 뷰어가 있지도 않은 장을 넘기려 한다.
-    assert_eq!(packed.qr_plan.as_ref().unwrap().total, images.len());
-    // 첫 장은 응답에 함께 실려 온다.
-    assert_eq!(
-        packed.qr_first.as_ref().unwrap().png_base64,
-        images[0].png_base64
-    );
-    assert!(images.len() > 1, "조각이 나뉘어야 한다: {}", images.len());
-    // 화면에서 장을 넘길 때 크기가 들썩이지 않도록 모두 같은 규격이어야 한다.
-    assert!(images
+/// 예전 버전이 만든 `#i/N` 조각 텍스트를 이어 붙여 넣어도 계속 풀린다. 이제 조각은 만들지 않지만,
+/// 이미 누군가의 메모장에 들어 있는 텍스트가 갑자기 열리지 않으면 안 된다.
+#[test]
+fn old_piece_texts_still_unpack() {
+    let work = tempfile::tempdir().unwrap();
+    let source = work.path().join("원본");
+    build_small_tree(&source);
+
+    let container = work.path().join("bundle.txt");
+    let key = "조각 형식";
+    pack_to_file(std::slice::from_ref(&source), key, &container, &mut silent).unwrap();
+
+    let text = fs::read_to_string(&container).unwrap();
+    let body = packer_lib::armor::body_of(&text).unwrap();
+    // 카메라 앱이 조각 끝의 줄바꿈을 떼어 낸 최악의 경우 — 앞 조각 본문 끝에 다음 조각의 순서
+    // 표시가 달라붙는다.
+    let pasted: String = packer_lib::armor::pieces(&body, 5)
         .iter()
-        .all(|i| i.png_modules == images[0].png_modules));
-    assert!(images.iter().all(|i| i.ec_level == images[0].ec_level));
-
-    // 사용자가 조각을 순서대로 찍어 이어 붙인 상황. 카메라 앱이 조각 끝의 줄바꿈을 떼어 낸
-    // 최악의 경우로 만든다 — 그러면 앞 조각 본문 끝에 다음 조각의 순서 표시가 달라붙는다.
-    let mut pasted = String::new();
-    for (at, image) in images.iter().enumerate() {
-        assert_eq!(image.index, at + 1);
-        assert_eq!(image.total, images.len());
-        pasted.push_str(decode_qr_png(&image.png_base64).trim_end_matches('\n'));
-    }
+        .map(|p| p.trim_end_matches('\n').to_string())
+        .collect();
 
     let dest = work.path().join("복원");
     let restored = unpack_to_dir(&from_text(&pasted), key, &dest, &mut silent).unwrap();
-    assert!(
-        restored.hash_mismatch.is_empty(),
-        "{:?}",
-        restored.hash_mismatch
-    );
-    assert!(restored.skipped.is_empty(), "{:?}", restored.skipped);
+    assert!(restored.hash_mismatch.is_empty());
     assert_trees_match(&source, &dest.join("원본"));
 }
 
-/// 조각을 순서대로 찍지 않으면 무엇이 잘못됐는지 짚어 준다.
+/// 예전 조각을 순서대로 붙이지 않았으면 무엇이 잘못됐는지 짚어 준다.
 ///
 /// 이 안내가 없으면 "이 파일은 이 프로그램으로 묶은 파일이 아닙니다" 나 "손상되었습니다" 가
 /// 나오는데, 둘 다 사실과 다르고 사용자를 엉뚱한 곳으로 보낸다.
 #[test]
-fn reports_pieces_pasted_out_of_order() {
+fn reports_old_pieces_pasted_out_of_order() {
     let work = tempfile::tempdir().unwrap();
     let source = work.path().join("원본");
     build_small_tree(&source);
@@ -825,14 +833,11 @@ fn reports_pieces_pasted_out_of_order() {
 
     let container = work.path().join("bundle.txt");
     let key = "순서 테스트";
-    let (_, plan) =
-        pack_to_file_with_qr(std::slice::from_ref(&source), key, &container, &mut silent).unwrap();
+    pack_to_file(std::slice::from_ref(&source), key, &container, &mut silent).unwrap();
 
-    let mut texts: Vec<String> = all_pieces(&plan.unwrap())
-        .iter()
-        .map(|image| decode_qr_png(&image.png_base64))
-        .collect();
-    assert!(texts.len() > 2, "순서를 바꿔 볼 만큼 나뉘어야 한다");
+    let text = fs::read_to_string(&container).unwrap();
+    let body = packer_lib::armor::body_of(&text).unwrap();
+    let mut texts = packer_lib::armor::pieces(&body, 4);
     texts.swap(1, 2);
 
     let dest = work.path().join("복원");
@@ -845,72 +850,60 @@ fn reports_pieces_pasted_out_of_order() {
     assert_destination_is_clean(&dest);
 }
 
-/// 조각 형식 자체는 디코더 없이도 지켜져야 한다. `rqrr` 을 나중에 걷어내도 이 계약은 남는다.
+/// 화면 전송의 약속 — 묶음으로 나눠 보낸 것을 폰이 모아 다시 armor 로 감싸면, PC 가 저장한 `.txt` 의
+/// 본문과 **같은 텍스트**가 되고 그대로 풀린다.
+///
+/// 폰이 하는 일(`mobile/www/segments.js` + `armor.js`)을 여기서 그대로 흉내 낸다: 봉투를 벗겨 본문을
+/// offset 순서로 잇고, 전체 SHA-256 을 맞춰 보고, 한 줄 armor 로 감싼다.
 #[test]
-fn qr_pieces_survive_the_paste_path_without_a_decoder() {
+fn cimbar_segments_rebuild_the_same_container() {
+    use base64::Engine as _;
+    use packer_lib::cimbar::{Segments, HEADER_LEN};
+    use sha2::Digest as _;
+
     let work = tempfile::tempdir().unwrap();
     let source = work.path().join("원본");
     build_small_tree(&source);
+    write_file(&source.join("noise.bin"), &incompressible(50_000));
 
     let container = work.path().join("bundle.txt");
-    let key = "조각 형식";
+    let key = "화면 전송";
     pack_to_file(std::slice::from_ref(&source), key, &container, &mut silent).unwrap();
 
-    let text = fs::read_to_string(&container).unwrap();
-    let body = packer_lib::armor::body_of(&text).unwrap();
-    let pieces = packer_lib::armor::pieces(&body, 5);
+    let raw = packer_lib::commands::container_bytes(&container).unwrap();
+    // 묶음이 여러 개 나오도록 작게 자른다 (3의 배수).
+    let segments = Segments::with_segment_size(raw.clone(), 3 * 4096).unwrap();
+    assert!(segments.count() > 2, "{}개", segments.count());
 
+    // 폰은 묶음을 아무 순서로나 받는다.
+    let mut received: Vec<Vec<u8>> = (0..segments.count())
+        .rev()
+        .map(|i| segments.segment(i).unwrap())
+        .collect();
+    received.sort_by_key(|seg| u64::from_le_bytes(seg[24..32].try_into().unwrap()));
+    let mut joined = Vec::new();
+    for seg in &received {
+        let body = &seg[HEADER_LEN..];
+        assert_eq!(&seg[64..96], sha2::Sha256::digest(body).as_slice());
+        joined.extend_from_slice(body);
+    }
+    assert_eq!(
+        &received[0][32..64],
+        sha2::Sha256::digest(&joined).as_slice()
+    );
+    assert_eq!(joined, raw);
+
+    // 묶음마다 따로 Base64 를 해 이어 붙여도 (묶음 크기가 3의 배수라) 전체를 한 번에 한 것과 같다.
+    let per_segment: String = received
+        .iter()
+        .map(|seg| base64::engine::general_purpose::STANDARD.encode(&seg[HEADER_LEN..]))
+        .collect();
+    let saved = fs::read_to_string(&container).unwrap();
+    assert_eq!(per_segment, packer_lib::armor::body_of(&saved).unwrap());
+
+    let rewrapped = packer_lib::armor::wrap_single_line(&per_segment);
     let dest = work.path().join("복원");
-    let restored = unpack_to_dir(&from_text(&pieces.concat()), key, &dest, &mut silent).unwrap();
+    let restored = unpack_to_dir(&from_text(&rewrapped), key, &dest, &mut silent).unwrap();
     assert!(restored.hash_mismatch.is_empty());
     assert_trees_match(&source, &dest.join("원본"));
-}
-
-/// QR 로 옮길 만한 크기가 아니면 조용히 비워 두고, 화면이 그 이유를 말할 수 있게 한도를 알려 준다.
-#[test]
-fn qr_is_omitted_for_a_large_container() {
-    let work = tempfile::tempdir().unwrap();
-    let source = work.path().join("원본");
-    // 압축이 안 되는 400 KiB — 어떤 나눔으로도 조각 상한에 담기지 않는다.
-    write_file(&source.join("noise.bin"), &incompressible(400 * 1024));
-
-    let container = work.path().join("bundle.txt");
-    let (packed, plan) =
-        pack_to_file_with_qr(std::slice::from_ref(&source), "키", &container, &mut silent).unwrap();
-
-    assert!(plan.is_none());
-    assert!(packed.qr_plan.is_none());
-    assert!(packed.qr_first.is_none());
-    assert!(packed.qr_omitted);
-    assert_eq!(packed.qr_limit_pieces, 128);
-    assert_eq!(packed.qr_limit_bytes, 2953);
-    // 묶기 자체는 성공했다. 텍스트는 정상으로 나와야 한다.
-    assert!(packed.container_bytes > 0);
-}
-
-/// 작은 묶음은 한 장으로 나온다. 사용자가 폰을 한 번만 대면 끝나는 경우다.
-#[test]
-fn a_small_bundle_fits_in_a_single_symbol() {
-    let work = tempfile::tempdir().unwrap();
-    let source = work.path().join("메모.txt");
-    write_file(&source, "회의 시간 3시로 변경\n장소는 그대로\n".as_bytes());
-
-    let container = work.path().join("bundle.txt");
-    let key = "한 장이면 충분";
-    let (packed, plan) =
-        pack_to_file_with_qr(std::slice::from_ref(&source), key, &container, &mut silent).unwrap();
-
-    let images = all_pieces(plan.as_ref().expect("작은 메모는 한 장에 담겨야 한다"));
-    assert_eq!(images.len(), 1);
-    assert_eq!(images[0].total, 1);
-    assert_eq!(packed.qr_plan.as_ref().unwrap().total, 1);
-
-    // 한 장짜리도 스캔해서 붙여넣으면 그대로 풀린다.
-    let dest = work.path().join("복원");
-    let pasted = decode_qr_png(&images[0].png_base64);
-    unpack_to_dir(&from_text(&pasted), key, &dest, &mut silent).unwrap();
-    assert_eq!(
-        fs::read(dest.join("메모.txt")).unwrap(),
-        fs::read(&source).unwrap()
-    );
 }

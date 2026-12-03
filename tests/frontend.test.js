@@ -7,6 +7,7 @@
 //   pnpm test
 
 import assert from "node:assert/strict";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { afterEach, describe, it } from "node:test";
@@ -43,7 +44,7 @@ const settleDebounce = () => new Promise((resolve) => setTimeout(resolve, 320));
  *
  * @param {Record<string, Function>} handlers 명령 이름 → 응답 함수
  */
-async function mount(handlers = {}) {
+async function mount(handlers = {}, options = {}) {
   const dom = new JSDOM(html, {
     runScripts: "outside-only",
     url: "http://localhost/",
@@ -80,6 +81,19 @@ async function mount(handlers = {}) {
         },
       }),
     },
+  };
+
+  // 실제 송신기(`cimbar-send.js`)는 워커에서 WASM 을 돌리므로 jsdom 에서는 뜨지 않는다. index.html 의
+  // <script> 도 이 설정에서는 실행되지 않으므로, 같은 전역에 가짜를 끼운다.
+  const sender = fakeSender(options.sender);
+  window.PackerCimbarSender = sender.factory;
+  const fullscreen = [];
+  window.__TAURI__.window = {
+    getCurrentWindow: () => ({
+      setFullscreen: async (on) => {
+        fullscreen.push(on);
+      },
+    }),
   };
 
   window.eval(mainJs);
@@ -159,22 +173,33 @@ async function mount(handlers = {}) {
       await settle();
     },
     rows: () => Array.from(window.document.querySelectorAll('[data-pk="pack-list"] .row')),
-    /** 스트림 타일 판에 서 있는 그림들. `src` 속성을 그대로 준다. */
-    tiles: () =>
-      Array.from(hook("pack-qr-stream-grid")?.children ?? []).map((img) =>
-        img.getAttribute("src"),
-      ),
-    /** 타일에 인라인으로 박힌 폭. 정수 배율이 실제로 적용됐는지 본다. */
-    tileWidths: () =>
-      Array.from(hook("pack-qr-stream-grid")?.children ?? []).map((img) => img.style.width),
-    /** 타일 수 라디오를 고른다. */
-    pickTiles: async (count) => {
-      const radio = Array.from(
-        window.document.querySelectorAll('[data-pk="pack-qr-tile"]'),
-      ).find((r) => r.value === String(count));
-      assert.ok(radio, `${count}장 선택지가 없다`);
-      radio.checked = true;
-      radio.dispatchEvent(new window.Event("change", { bubbles: true }));
+    /** 가짜 송신기가 받은 일 (`fakeSender` 참고). */
+    sender: sender.log,
+    /** 창 API 의 setFullscreen 에 넘어간 값들. */
+    fullscreen,
+    /** 송신기가 프레임을 `n` 장 그린 것처럼 알린다. */
+    frames: async (n) => {
+      assert.ok(sender.log.live, "송신기가 아직 없다");
+      sender.log.live.emit(n);
+      await settle();
+      await settle();
+    },
+    /** 키 하나를 누른다. `name` 이 없으면 문서에 보낸다. */
+    key: async (name, key) => {
+      const target = name ? hook(name) : window.document;
+      target.dispatchEvent(new window.KeyboardEvent("keydown", { key, bubbles: true }));
+      await settle();
+      await settle();
+    },
+    /** 고르기 칸의 값을 바꾼다. */
+    select: async (name, value) => {
+      const node = hook(name);
+      node.value = value;
+      node.dispatchEvent(new window.Event("change", { bubbles: true }));
+      await settle();
+    },
+    settle: async () => {
+      await settle();
       await settle();
     },
     /** 안쪽 탭을 누른다. `which` 는 data-input / data-result 값이다. */
@@ -190,34 +215,89 @@ async function mount(handlers = {}) {
   };
 }
 
-/** jsdom 은 이미지를 디코드하지 않는다. Rust 가 준 문자열이 src 로 그대로 흘러가는지만 본다. */
-const qrPage = (n) => ({
-  index: n,
-  total: 0, // 아래 qrPages 에서 채운다.
-  png_base64: `QRPNG${n}`,
-  // floor(560/100)=5 → 500px. 클램프 [3,10] 안쪽이라 산술 자체를 못박는다.
-  png_modules: 100,
-  ec_level: "M",
-  text_bytes: 1024,
-});
-const qrPages = (total) =>
-  Array.from({ length: total }, (_, i) => ({ ...qrPage(i + 1), total }));
+/**
+ * 가짜 cimbar 송신기.
+ *
+ * 실제 것은 워커에서 WASM 을 돌린다 — 그 왕복은 `scripts/cimbar-e2e.mjs` 가 브라우저에서 본다.
+ * 여기서는 main.js 가 무엇을 언제 시키는지만 적어 둔다.
+ */
+function fakeSender({ failReady = null } = {}) {
+  const log = { created: 0, loads: [], plays: [], pauses: 0, disposed: 0, live: null };
+  const factory = {
+    create(stage) {
+      log.created += 1;
+      const listeners = new Set();
+      const handle = {
+        stage,
+        ready: failReady ? Promise.reject(new Error(failReady)) : Promise.resolve(),
+        load: async (bytes, opts) => {
+          log.loads.push({ bytes: new Uint8Array(bytes), ...opts });
+        },
+        play: (fps) => log.plays.push(fps),
+        pause: () => {
+          log.pauses += 1;
+        },
+        onFrame: (cb) => {
+          listeners.add(cb);
+          return () => listeners.delete(cb);
+        },
+        dispose: () => {
+          log.disposed += 1;
+          listeners.clear();
+        },
+        emit: (n) => {
+          for (let i = 0; i < n; i += 1) for (const cb of [...listeners]) cb(i + 1);
+        },
+      };
+      handle.ready.catch(() => {});
+      log.live = handle;
+      return handle;
+    },
+  };
+  return { factory, log };
+}
+
+const MiB = 1024 * 1024;
+const FINGERPRINT = "0123456789abcdef";
 
 /**
- * `total` 장짜리 나눔을 흉내 내는 응답 조각.
+ * Rust 의 `CimbarPlan` 과 같은 모양.
  *
- * 그림은 응답에 실려 오지 않는다 — 첫 장만 함께 오고 나머지는 `qr_piece` 로 받아 간다
- * (조각 상한이 128장이라 전부 실으면 응답이 메가바이트가 된다).
+ * `frames_needed` 를 작게 두어 자동 넘김을 몇 프레임으로 시험한다 (실제 6 MiB 묶음은 약 850).
+ * 묶음 하나면 300 KB, 여럿이면 6 MiB 씩 나눈 크기다.
  */
-const qrPlan = (total) => ({
-  qr_plan: { total, png_modules: 100, ec_level: "M" },
-  qr_first: { ...qrPage(1), total },
-  qr_omitted: false,
-});
+function cimbarPlan(count, { framesNeeded = 10 } = {}) {
+  const segmentBytes = 6 * MiB;
+  const total = count > 1 ? segmentBytes * (count - 1) + 1000 : 300 * 1024;
+  return {
+    total_bytes: total,
+    segment_bytes: segmentBytes,
+    fingerprint: FINGERPRINT,
+    limit_bytes: 128 * MiB,
+    segments: Array.from({ length: count }, (_, i) => ({
+      index: i,
+      bytes: 96 + (i < count - 1 ? segmentBytes : total - segmentBytes * (count - 1)),
+      encode_id: (0x01 + i) & 0x7f,
+      name: `packer-${FINGERPRINT}-${i + 1}of${count}.pkc`,
+      frames_needed: framesNeeded,
+    })),
+  };
+}
 
-/** QR 한 장에 담기는 최대 바이트와 최대 장수 (Rust 의 qr::MAX_SYMBOL_BYTES / MAX_PIECES). */
-const QR_LIMIT_BYTES = 2953;
-const QR_LIMIT_PIECES = 128;
+/** 묶음 봉투 하나 (머리 96 B + 본문 조금). main.js 는 앞 40 B 만 읽는다 (`cimbar.rs` 의 배치). */
+function envelope(index, fingerprint = FINGERPRINT) {
+  const bytes = new Uint8Array(96 + 8);
+  bytes.set([0x50, 0x4b, 0x43, 0x31], 0); // "PKC1"
+  bytes[4] = 1;
+  bytes[6] = index & 0xff;
+  bytes[7] = index >> 8;
+  for (let i = 0; i < 8; i += 1) bytes[32 + i] = parseInt(fingerprint.slice(i * 2, i * 2 + 2), 16);
+  bytes.fill(0xab, 96);
+  return bytes.buffer;
+}
+
+/** 기본 카메라용 QR 한 장. jsdom 은 이미지를 디코드하지 않으므로 문자열이 src 로 가는지만 본다. */
+const QR_SINGLE = { png_base64: "QRPNG1", png_modules: 100, ec_level: "M", text_bytes: 1024 };
 
 const PACK_RESULT = {
   // 저장 위치를 나중에 묻게 되면서 결과는 **임시 폴더**에 먼저 앉는다. 사람이 고른 자리는
@@ -231,9 +311,7 @@ const PACK_RESULT = {
   skipped: [],
   preview: ARMOR_TEXT,
   preview_omitted: false,
-  ...qrPlan(1),
-  qr_limit_bytes: QR_LIMIT_BYTES,
-  qr_limit_pieces: QR_LIMIT_PIECES,
+  qr_single: QR_SINGLE,
 };
 
 /** 흔한 응답을 미리 채운 핸들러 모음. */
@@ -252,19 +330,9 @@ function handlers(overrides = {}) {
       dir_count: 0,
     }),
 
-    /// 뷰어가 장을 넘길 때마다 한 장씩 받아 간다. 실제 명령과 같이 1부터 센다.
-    qr_piece: async ({ index }) => ({ ...qrPage(index), total: 0 }),
-
-    qr_stream_open: async () => ({
-      total_bytes: 400 * 1024,
-      block_size: 1441,
-      blocks: 285,
-      fingerprint: "0123456789abcdef",
-      png_modules: 133,
-      frames_needed: 317,
-    }),
-    qr_stream_frame: async ({ seq }) => ({ png_base64: `FRAME${seq}`, png_modules: 133 }),
-    qr_stream_close: async () => null,
+    cimbar_open: async () => cimbarPlan(1),
+    cimbar_segment: async ({ index }) => envelope(index),
+    cimbar_close: async () => null,
 
     inspect: async ({ path: p }) => ({
       source: "file",
@@ -339,8 +407,8 @@ afterEach(() => {
   open = [];
 });
 
-async function boot(overrides) {
-  const app = await mount(handlers(overrides));
+async function boot(overrides, options) {
+  const app = await mount(handlers(overrides), options);
   open.push(app.dom);
   return app;
 }
@@ -492,8 +560,8 @@ describe("묶고 암호화하기", () => {
   });
 
   it("묶기 전에는 저장 위치를 묻지 않는다", async () => {
-    // 결과를 텍스트로 부칠지 QR 로 비출지는 크기를 알아야 정할 수 있고, 그 크기는 묶어 봐야
-    // 나온다. QR 로 비추고 말 것이었다면 파일은 애초에 만들 필요가 없었다.
+    // 결과를 텍스트로 부칠지 휴대폰에 비출지는 크기를 알아야 정할 수 있고, 그 크기는 묶어 봐야
+    // 나온다. 휴대폰에 비추고 말 것이었다면 파일은 애초에 만들 필요가 없었다.
     const app = await boot();
     await packOnce(app);
 
@@ -531,7 +599,7 @@ describe("묶고 암호화하기", () => {
     assert.equal(app.hook("pack-status").dataset.kind, "error");
     assert.match(app.text("pack-status"), /액세스가 거부되었습니다/);
     assert.equal(app.visible("pack-output"), false);
-    assert.equal(app.visible("pack-qr"), false, "실패한 뒤 지난 QR 이 남으면 엉뚱한 그림을 보낸다");
+    assert.equal(app.visible("pack-cimbar"), false, "실패한 뒤 지난 보내기가 남으면 엉뚱한 것을 보낸다");
   });
 
   it("건너뛴 항목이 있으면 경고로 알린다", async () => {
@@ -663,7 +731,7 @@ describe("입력 모드 — 파일 선택 / 텍스트 입력", () => {
   });
 });
 
-describe("결과 모드 — 텍스트 / QR 탭", () => {
+describe("결과 모드 — 텍스트 / 휴대폰 탭", () => {
   it("묶고 나서야 결과 탭이 뜨고, 텍스트 쪽이 먼저 열린다", async () => {
     const app = await boot();
     assert.equal(app.visible("pack-result"), false);
@@ -674,41 +742,21 @@ describe("결과 모드 — 텍스트 / QR 탭", () => {
       app.window.document.querySelectorAll('[data-pk="pack-result-panel"]'),
     );
     assert.equal(panels.find((p) => p.dataset.result === "text").hidden, false);
-    assert.equal(panels.find((p) => p.dataset.result === "qr").hidden, true);
+    assert.equal(panels.find((p) => p.dataset.result === "phone").hidden, true);
+    assert.equal(app.called("cimbar_open"), false, "휴대폰 탭에 들어오기 전에는 열지 않는다");
   });
 
-  it("QR 탭으로 옮기면 그림 쪽이 열린다", async () => {
+  it("휴대폰 탭으로 옮기면 보내기 쪽이 열린다", async () => {
     const app = await boot();
     await packOnce(app);
-    await app.subtab("pack-result-tab", "qr");
+    await app.subtab("pack-result-tab", "phone");
 
     const panels = Array.from(
       app.window.document.querySelectorAll('[data-pk="pack-result-panel"]'),
     );
-    assert.equal(panels.find((p) => p.dataset.result === "qr").hidden, false);
+    assert.equal(panels.find((p) => p.dataset.result === "phone").hidden, false);
     assert.equal(panels.find((p) => p.dataset.result === "text").hidden, true);
-    assert.equal(app.visible("pack-qr"), true);
-  });
-
-  it("QR 탭에서 나가면 흘려 보내던 것을 멈춘다", async () => {
-    // 안 보이는 화면에서 프레임 번호만 앞으로 가면 폰은 그 번호들을 영영 못 본다.
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-    await app.subtab("pack-result-tab", "qr");
-    await app.click("pack-qr-stream-start");
-    assert.equal(app.text("pack-qr-stream-start"), "그만 보내기");
-
-    await app.subtab("pack-result-tab", "text");
-    assert.ok(app.called("qr_stream_close"), "탭을 떠나면 붙잡은 바이트를 놓아야 한다");
-    assert.equal(app.text("pack-qr-stream-start"), "스트림으로 보내기");
+    assert.equal(app.visible("pack-cimbar"), true);
   });
 
   it("'파일로 저장' 이 위치를 묻고 그 자리로 옮겨 적는다", async () => {
@@ -846,758 +894,528 @@ describe("텍스트 결과 — 요청의 핵심", () => {
   });
 });
 
-describe("QR 코드 — 휴대폰으로 옮기기", () => {
-  it("묶은 결과를 QR 코드 그림으로도 보여 준다", async () => {
+describe("휴대폰으로 보내기 — 화면 코드", () => {
+  /** 묶고 휴대폰 탭으로 들어간다. */
+  async function openPhone(app, key = "pw123456") {
+    await packOnce(app, key);
+    await app.subtab("pack-result-tab", "phone");
+  }
+
+  it("탭에 들어오면 계획을 받아 두고, 누르기 전에는 흘리지 않는다", async () => {
+    // 코드는 초당 여러 번 깜빡인다. 사람이 누르기 전에 화면에서 번쩍이지 않게 한다.
     const app = await boot();
-    await packOnce(app);
+    await openPhone(app);
 
-    assert.equal(app.visible("pack-qr"), true);
-    assert.equal(app.hook("pack-qr").dataset.state, "single");
-    assert.equal(app.visible("pack-qr-image"), true);
-    assert.equal(app.attr("pack-qr-image", "src"), "data:image/png;base64,QRPNG1");
-    assert.match(app.text("pack-qr-note"), /기본 카메라/);
-    // 스캔한 다음 무엇을 해야 하는지까지 말해 줘야 쓸모가 있다. 카메라는 뜻 없는 Base64 벽만
-    // 보여 주기 때문이다.
-    assert.match(app.text("pack-qr-note"), /풀기 탭에 붙여넣으면/);
+    assert.ok(app.called("cimbar_open"));
+    assert.equal(app.sender.created, 0, "누르기 전에 워커를 띄우지 않는다");
+    assert.equal(app.text("pack-cimbar-start"), "보내기 시작");
+    assert.equal(app.hook("pack-cimbar-start").disabled, false);
+    assert.equal(app.visible("pack-cimbar-placeholder"), true);
+    assert.match(app.text("pack-cimbar-note"), /300 KB/);
+    assert.match(app.text("pack-cimbar-note"), /Packer 앱/);
+    assert.match(app.text("pack-cimbar-eta"), /빠르면 약 1초/);
   });
 
-  it("한 장이면 넘기기 도구가 아예 나오지 않는다", async () => {
+  it("보내기 시작을 누르면 첫 묶음을 실어 흘린다", async () => {
     const app = await boot();
-    await packOnce(app);
+    await openPhone(app);
+    await app.click("pack-cimbar-start");
 
-    // 뜻이 없는 조작 도구는 잠그기보다 감춘다 — 잠가 두면 더 있을 것처럼 보인다.
-    assert.equal(app.visible("pack-qr-nav"), false);
-    assert.equal(app.text("pack-qr-index"), "");
+    assert.equal(app.sender.created, 1);
+    assert.equal(app.sender.loads.length, 1);
+    const load = app.sender.loads[0];
+    assert.equal(load.name, `packer-${FINGERPRINT}-1of1.pkc`);
+    assert.equal(load.encodeId, 1);
+    assert.equal(load.skip, 0);
+    // Rust 가 준 봉투가 그대로 워커로 간다 — 고치거나 다시 감싸지 않는다.
+    assert.deepEqual(Array.from(load.bytes.slice(0, 4)), [0x50, 0x4b, 0x43, 0x31]);
+    assert.deepEqual(app.sender.plays, [15], "기본 속도는 초당 15장");
+    assert.equal(app.text("pack-cimbar-start"), "멈추기");
+    assert.equal(app.attr("pack-cimbar-start", "aria-pressed"), "true");
+    assert.equal(app.visible("pack-cimbar-placeholder"), false);
   });
 
-  it("QR 그림을 정수 배율로만 키운다", async () => {
+  it("묶음이 하나면 넘기기와 남은 묶음 칸이 나오지 않는다", async () => {
+    // 넘길 곳이 영원히 없다. 뜻이 없는 조작 도구는 잠그기보다 감춘다.
     const app = await boot();
-    await packOnce(app);
+    await openPhone(app);
 
-    // 모듈 폭에 소수점이 붙으면 휴대폰이 초점을 맞춰도 인식하지 못한다.
-    // 100모듈 → floor(560/100)=5배 → 500px.
-    assert.equal(app.hook("pack-qr-image").style.width, "500px");
+    assert.equal(app.visible("pack-cimbar-nav"), false);
+    assert.equal(app.visible("pack-cimbar-only-row"), false);
+    assert.equal(app.text("pack-cimbar-index"), "");
   });
 
-  it("여러 장으로 나뉘면 장수와 이어 붙이는 방법을 알려 준다", async () => {
-    const app = await boot({
-      pack: async () => ({ ...PACK_RESULT, container_bytes: 12 * 1024, ...qrPlan(16) }),
-    });
-    await packOnce(app, "pw123456");
-
-    assert.equal(app.hook("pack-qr").dataset.state, "split");
-    assert.equal(app.visible("pack-qr-nav"), true);
-    assert.equal(app.text("pack-qr-index"), "1 / 16");
-
-    const note = app.text("pack-qr-note");
-    assert.match(note, /16장으로 나눴습니다/);
-    // 이제 쉬운 길이 먼저다 — 자동 넘김 + 조각 모으기 앱.
-    assert.match(note, /자동 넘김/);
-    assert.match(note, /한 바퀴 돌면 멈춥니다/);
-    // 손으로 이어 붙이는 길도 남아 있고, 앱이 이어 붙여 주지 않는다는 사실도 말해야 한다.
-    assert.match(note, /손으로 이어 붙일 수도 있습니다/);
-    // 추상적인 표기 대신 실제 값이라야 붙여넣은 텍스트에서 알아본다.
-    assert.match(note, /#1\/16 부터 #16\/16 까지/);
-    // 순서 표시를 쓰레기로 보고 지우다 Base64 를 함께 지우는 사고를 막는다.
-    assert.match(note, /지우지 않아도 됩니다/);
-  });
-
-  it("자동 넘김이 스스로 장을 넘기고 마지막 장에서 멈춘다", async () => {
-    const app = await boot({ pack: async () => ({ ...PACK_RESULT, ...qrPlan(3) }) });
-    await packOnce(app, "pw123456");
-
-    // 속도를 최소로 내려 테스트가 오래 걸리지 않게 한다.
-    app.hook("pack-qr-speed").value = "300";
-    await app.click("pack-qr-play");
-    assert.equal(app.text("pack-qr-play"), "멈춤");
-    assert.equal(app.hook("pack-qr-play").getAttribute("aria-pressed"), "true");
-
-    await app.wait(1100);
-
-    assert.equal(app.text("pack-qr-index"), "3 / 3");
-    // 한 바퀴 돌면 멈춘다. '다음' 이 잠기는 것이 "다 찍었다" 는 유일한 신호라서, 무한히
-    // 돌면 그 신호가 사라진다.
-    assert.equal(app.text("pack-qr-play"), "자동 넘김");
-    assert.equal(app.hook("pack-qr-next").disabled, true);
-  });
-
-  it("자동 넘김 중에 손으로 넘기면 자동이 비켜 준다", async () => {
-    const app = await boot({ pack: async () => ({ ...PACK_RESULT, ...qrPlan(8) }) });
-    await packOnce(app, "pw123456");
-
-    app.hook("pack-qr-speed").value = "1500";
-    await app.click("pack-qr-play");
-    await app.click("pack-qr-next");
-
-    // 둘이 동시에 장을 옮기면 어느 쪽도 못 쫓는다.
-    assert.equal(app.text("pack-qr-play"), "자동 넘김");
-    assert.equal(app.text("pack-qr-index"), "2 / 8");
-  });
-
-  it("한 장짜리에는 자동 넘김이 뜻이 없다", async () => {
+  it("프레임이 지나가면 진행을 적어 준다", async () => {
     const app = await boot();
-    await packOnce(app);
-    // nav 자체가 감춰지므로 버튼도 함께 사라진다.
-    assert.equal(app.visible("pack-qr-nav"), false);
-    assert.equal(app.hook("pack-qr-play").disabled, true);
-    // 부를 장도 없다.
-    assert.equal(app.visible("pack-qr-jump"), false);
+    await openPhone(app);
+    await app.click("pack-cimbar-start");
+    await app.frames(3);
+
+    assert.match(app.text("pack-cimbar-status"), /보내는 중 · 3번째 프레임/);
   });
 
-  it("놓친 장 번호를 넣으면 그 장이 바로 나온다", async () => {
-    // 마지막 한두 장 때문에 한 바퀴(128장이면 45초)를 다시 도는 것을 없애려고 있는 길이다.
-    const app = await boot({ pack: async () => ({ ...PACK_RESULT, ...qrPlan(16) }) });
-    await packOnce(app, "pw123456");
+  it("멈췄다 다시 누르면 실어 둔 묶음을 그대로 잇는다", async () => {
+    const app = await boot();
+    await openPhone(app);
+    await app.click("pack-cimbar-start");
+    await app.frames(4);
+    await app.click("pack-cimbar-start");
 
-    assert.equal(app.visible("pack-qr-jump"), true);
-    await app.type("pack-qr-goto", "7");
-    await app.click("pack-qr-goto-go");
+    assert.equal(app.sender.pauses > 0, true);
+    assert.equal(app.text("pack-cimbar-start"), "이어 보내기");
+    assert.match(app.text("pack-cimbar-status"), /멈췄습니다/);
 
-    assert.equal(app.text("pack-qr-index"), "7 / 16");
-    // 한 장이면 돌 이유가 없다 — 폰이 읽을 때까지 가만히 서 있는 것이 맞다.
-    assert.equal(app.text("pack-qr-play"), "자동 넘김");
-    assert.match(app.text("pack-qr-goto-note"), /7번 장입니다/);
-    assert.equal(app.visible("pack-qr-goto-clear"), false);
-
-    // 보고 있던 장을 다시 불러도 말은 해 준다 — 잘못 눌렀다고 오해하지 않도록.
-    await app.click("pack-qr-goto-go");
-    assert.equal(app.text("pack-qr-index"), "7 / 16");
-    assert.match(app.text("pack-qr-goto-note"), /7번 장입니다/);
+    await app.click("pack-cimbar-start");
+    assert.equal(app.sender.created, 1, "워커를 새로 띄우지 않는다");
+    assert.equal(app.sender.loads.length, 1, "같은 묶음을 다시 싣지 않는다");
+    assert.deepEqual(app.sender.plays, [15, 15]);
   });
 
-  it("목록을 돌다가 한 장을 부르면 목록을 놓는다", async () => {
-    const app = await boot({ pack: async () => ({ ...PACK_RESULT, ...qrPlan(16) }) });
-    await packOnce(app, "pw123456");
+  it("탭을 떠나면 워커를 내리고 Rust 도 컨테이너를 놓게 한다", async () => {
+    // 안 보이는 화면에서 흘려 봐야 폰은 아무것도 못 읽는다. 128 MiB 짜리 WASM 힙과 컨테이너를
+    // 붙잡고 있을 이유도 없다.
+    const app = await boot();
+    await openPhone(app);
+    await app.click("pack-cimbar-start");
+    await app.subtab("pack-result-tab", "text");
+    await app.settle();
 
-    await app.type("pack-qr-goto", "3, 7");
-    await app.click("pack-qr-goto-go");
-    assert.equal(app.text("pack-qr-index"), "3 / 16 · 부른 장 1/2");
-
-    await app.type("pack-qr-goto", "9");
-    await app.click("pack-qr-goto-go");
-
-    assert.equal(app.text("pack-qr-index"), "9 / 16", "목록 표시가 남으면 안 된다");
-    assert.equal(app.text("pack-qr-play"), "자동 넘김", "한 장을 부르면 돌기를 멈춘다");
-    assert.equal(app.visible("pack-qr-goto-clear"), false);
+    assert.equal(app.sender.disposed, 1);
+    assert.ok(app.called("cimbar_close"));
   });
 
-  it("여러 장을 넣으면 그 목록만 되풀이해 돈다", async () => {
-    const asked = [];
-    const app = await boot({
-      pack: async () => ({ ...PACK_RESULT, ...qrPlan(16) }),
-      qr_piece: async ({ index }) => {
-        asked.push(index);
-        return { ...qrPage(index), total: 16 };
-      },
-    });
-    await packOnce(app, "pw123456");
+  it("돌아오면 묶음마다 멈춘 자리부터 잇는다", async () => {
+    // 처음부터 다시 흘리면 폰이 이미 가진 블록만 되풀이한다.
+    const app = await boot({ cimbar_open: async () => cimbarPlan(3) });
+    await openPhone(app);
+    await app.click("pack-cimbar-start");
+    await app.frames(5);
+    await app.subtab("pack-result-tab", "text");
+    await app.subtab("pack-result-tab", "phone");
 
-    app.hook("pack-qr-speed").value = "300";
-    await app.type("pack-qr-goto", "3, 7");
-    // 여기서부터 받아 온 장만 센다. 그 앞의 것은 1번 장 둘레를 미리 받아 둔 것이다.
-    const before = asked.length;
-    await app.click("pack-qr-goto-go");
-
-    // 넣자마자 돈다. 여기서 한 번 더 누르게 하는 것은 아무 판단도 더해 주지 않는다.
-    assert.equal(app.text("pack-qr-play"), "멈춤");
-    assert.equal(app.text("pack-qr-index"), "3 / 16 · 부른 장 1/2");
-    assert.match(app.text("pack-qr-goto-note"), /부른 2장만 돌립니다 \(3, 7\)/);
-    assert.match(app.text("pack-qr-goto-note"), /1바퀴째/);
-
-    await app.wait(700);
-
-    // 전체 순회는 한 바퀴에 멈추지만 부른 목록은 되풀이한다 — 두 장짜리 한 바퀴는 신호가
-    // 되지 못하고, 이 목록은 폰이 "이것만 있으면 된다" 고 알려 준 것이다.
-    assert.equal(app.text("pack-qr-play"), "멈춤", "목록은 한 바퀴에 멈추지 않는다");
-    assert.match(app.text("pack-qr-goto-note"), /[2-9]바퀴째/);
-    assert.match(app.text("pack-qr-index"), /^(3|7) \/ 16 · 부른 장 [12]\/2$/);
-    // 부르지 않은 장은 미리 받지도 않는다. 곧 그릴 장이 체류 시간 안에 도착해야 한다.
-    // (3번은 1번 장 둘레를 미리 받을 때 이미 캐시에 들어가 다시 묻지 않을 수 있다.)
-    const outside = asked.slice(before).filter((page) => page !== 3 && page !== 7);
-    assert.deepEqual(outside, [], `부르지 않은 장을 받아 왔다: ${outside}`);
-
-    await app.click("pack-qr-goto-clear");
-    assert.equal(app.text("pack-qr-goto-note"), "");
-    assert.equal(app.value("pack-qr-goto"), "");
-    assert.match(app.text("pack-qr-index"), /^(3|7) \/ 16$/, "보던 장은 그대로 둔다");
-
-    // 목록을 놓았으면 넘기기는 다시 전체를 오간다.
-    const page = Number(app.text("pack-qr-index").split(" ")[0]);
-    await app.click("pack-qr-next");
-    assert.equal(app.text("pack-qr-index"), `${page + 1} / 16`);
+    assert.equal(app.text("pack-cimbar-start"), "이어 보내기");
+    await app.click("pack-cimbar-start");
+    assert.equal(app.sender.created, 2);
+    const last = app.sender.loads.at(-1);
+    assert.equal(last.encodeId, 1);
+    assert.equal(last.skip, 5);
   });
 
-  it("범위 표기를 폰이 적어 준 그대로 받는다", async () => {
-    // 폰 화면의 "남은 순번 12~15" 를 그대로 옮겨 칠 수 있어야 한다 (mobile 의 summarizeIndices).
-    const app = await boot({ pack: async () => ({ ...PACK_RESULT, ...qrPlan(16) }) });
-    await packOnce(app, "pw123456");
+  it("이어 갈 자리는 인코더가 되돌아가는 주기 안으로 접는다", async () => {
+    // 인코더는 필요 블록의 두 배를 낸 뒤 처음으로 돌아간다. 그 너머로 건너뛰면 같은 블록을 다시
+    // 만드는 데 시간만 쓴다 (건너뛰기는 프레임마다 몇 ms 가 든다).
+    const app = await boot({ cimbar_open: async () => cimbarPlan(1, { framesNeeded: 4 }) });
+    await openPhone(app);
+    await app.click("pack-cimbar-start");
+    await app.frames(8); // 주기 = 2 × (4 − 1) = 6
+    await app.subtab("pack-result-tab", "text");
+    await app.subtab("pack-result-tab", "phone");
+    await app.click("pack-cimbar-start");
 
-    await app.type("pack-qr-goto", "12~15");
-    await app.click("pack-qr-goto-go");
-    assert.equal(app.text("pack-qr-index"), "12 / 16 · 부른 장 1/4");
+    assert.equal(app.sender.loads.at(-1).skip, 2);
+  });
 
-    // 손이 먼저 가는 `-` 도 받는다.
-    await app.click("pack-qr-goto-clear");
-    await app.type("pack-qr-goto", "2-3");
-    await app.click("pack-qr-goto-go");
-    assert.equal(app.text("pack-qr-index"), "2 / 16 · 부른 장 1/2");
+  it("묶음이 여럿이면 몇 개로 나눴는지와 남은 묶음을 넣는 법을 알려 준다", async () => {
+    const app = await boot({ cimbar_open: async () => cimbarPlan(3) });
+    await openPhone(app);
+
+    assert.match(app.text("pack-cimbar-note"), /3개 묶음으로 나눠 보냅니다/);
+    assert.match(app.text("pack-cimbar-note"), /순서는 상관없고/);
+    assert.match(app.text("pack-cimbar-note"), /남은 묶음 번호/);
+    assert.equal(app.visible("pack-cimbar-nav"), true);
+    assert.equal(app.visible("pack-cimbar-only-row"), true);
+    assert.equal(app.text("pack-cimbar-index"), "묶음 1 / 3");
+    // 묶음마다 ceil(10 × 1.5) = 15 프레임, 세 묶음 45 프레임을 초당 15장으로.
+    assert.equal(app.text("pack-cimbar-eta"), "한 바퀴 약 3초");
+  });
+
+  it("자동 넘김이 정해진 만큼 보여 준 뒤 다음 묶음으로, 끝에서는 처음으로 돌아간다", async () => {
+    const app = await boot({ cimbar_open: async () => cimbarPlan(3) });
+    await openPhone(app);
+    await app.click("pack-cimbar-start");
+
+    await app.frames(14);
+    assert.equal(app.sender.loads.length, 1, "필요한 만큼의 1.5배를 채우기 전에는 머문다");
+    await app.frames(1);
+    assert.equal(app.sender.loads.length, 2);
+    assert.equal(app.sender.loads[1].encodeId, 2);
+    assert.equal(app.text("pack-cimbar-index"), "묶음 2 / 3");
+
+    await app.frames(15);
+    await app.frames(15);
+    // 다 받을 때까지 도는 것이 기본이다. 폰은 다 받은 묶음을 건너뛴다.
+    const back = app.sender.loads.at(-1);
+    assert.equal(back.encodeId, 1);
+    assert.equal(back.skip, 15, "첫 묶음은 지난번에 멈춘 자리부터 잇는다");
+    assert.equal(app.text("pack-cimbar-index"), "묶음 1 / 3");
+  });
+
+  it("자동 넘김을 끄면 그 묶음에 머문다", async () => {
+    const app = await boot({ cimbar_open: async () => cimbarPlan(3) });
+    await openPhone(app);
+    await app.check("pack-cimbar-auto", false);
+    await app.click("pack-cimbar-start");
+    await app.frames(40);
+
+    assert.equal(app.sender.loads.length, 1);
+    assert.match(app.text("pack-cimbar-status"), /40번째 프레임/);
+  });
+
+  it("이전·다음 묶음으로 손으로 넘기고, 끝에서는 반대쪽 끝으로 간다", async () => {
+    const app = await boot({ cimbar_open: async () => cimbarPlan(3) });
+    await openPhone(app);
+
+    // 시작하기 전에는 어디서 시작할지만 정한다.
+    await app.click("pack-cimbar-prev");
+    assert.equal(app.text("pack-cimbar-index"), "묶음 3 / 3");
+    assert.equal(app.sender.created, 0);
+
+    await app.click("pack-cimbar-start");
+    assert.equal(app.sender.loads[0].encodeId, 3);
+    await app.click("pack-cimbar-next");
+    assert.equal(app.text("pack-cimbar-index"), "묶음 1 / 3");
+    assert.equal(app.sender.loads.at(-1).encodeId, 1);
+    assert.equal(app.text("pack-cimbar-start"), "멈추기", "손으로 넘겨도 계속 흘린다");
+  });
+
+  it("남은 묶음 번호를 넣으면 그 묶음들만 돈다", async () => {
+    const app = await boot({ cimbar_open: async () => cimbarPlan(5) });
+    await openPhone(app);
+    await app.type("pack-cimbar-only", "2, 4~5");
+    await app.click("pack-cimbar-only-go");
+
+    assert.match(app.text("pack-cimbar-only-note"), /묶음 2, 4~5 만 돌아가며 보냅니다/);
+    assert.equal(app.text("pack-cimbar-index"), "묶음 2 / 5 · 남은 묶음 1/3");
+    assert.equal(app.visible("pack-cimbar-only-clear"), true);
+    // 세 묶음 × 15 프레임.
+    assert.equal(app.text("pack-cimbar-eta"), "한 바퀴 약 3초");
+
+    await app.click("pack-cimbar-start");
+    await app.frames(15);
+    await app.frames(15);
+    await app.frames(15);
+    assert.deepEqual(
+      app.sender.loads.map((l) => l.encodeId),
+      [2, 4, 5, 2],
+      "목록 밖의 묶음(1, 3)은 보내지 않는다",
+    );
+  });
+
+  it("남은 묶음 번호를 엔터로도 넣는다", async () => {
+    const app = await boot({ cimbar_open: async () => cimbarPlan(5) });
+    await openPhone(app);
+    await app.type("pack-cimbar-only", "3");
+    await app.key("pack-cimbar-only", "Enter");
+
+    assert.equal(app.text("pack-cimbar-index"), "묶음 3 / 5 · 남은 묶음 1/1");
   });
 
   it("넣은 번호를 읽을 수 없으면 무엇을 적어야 하는지 말해 준다", async () => {
-    const app = await boot({ pack: async () => ({ ...PACK_RESULT, ...qrPlan(16) }) });
-    await packOnce(app, "pw123456");
+    const app = await boot({ cimbar_open: async () => cimbarPlan(5) });
+    await openPhone(app);
+    await app.type("pack-cimbar-only", "다");
+    await app.click("pack-cimbar-only-go");
 
-    await app.type("pack-qr-goto", "없는 번호");
-    await app.click("pack-qr-goto-go");
-    assert.match(app.text("pack-qr-goto-note"), /1 ~ 16 사이의 번호/);
-    assert.equal(app.text("pack-qr-index"), "1 / 16", "읽을 수 없으면 장을 옮기지 않는다");
-
-    // 범위 밖은 건너뛰되, 읽어낸 번호가 있으면 그것으로 진행한다.
-    await app.type("pack-qr-goto", "5, 99");
-    await app.click("pack-qr-goto-go");
-    assert.equal(app.text("pack-qr-index"), "5 / 16");
-    assert.match(app.text("pack-qr-goto-note"), /밖의 번호는 건너뛰었습니다/);
+    assert.match(app.text("pack-cimbar-only-note"), /1~5 사이로 적어 주세요/);
+    assert.equal(app.text("pack-cimbar-index"), "묶음 1 / 5");
   });
 
-  it("새로 묶으면 지난 결과의 부른 목록이 남지 않는다", async () => {
-    // 남아 있으면 새 묶음의 엉뚱한 장을 부른다.
-    const app = await boot({ pack: async () => ({ ...PACK_RESULT, ...qrPlan(16) }) });
-    await packOnce(app, "pw123456");
-    await app.type("pack-qr-goto", "3, 7");
-    await app.click("pack-qr-goto-go");
+  it("범위 밖의 번호는 빼고 나머지로 진행한다", async () => {
+    const app = await boot({ cimbar_open: async () => cimbarPlan(3) });
+    await openPhone(app);
+    await app.type("pack-cimbar-only", "2, 9");
+    await app.click("pack-cimbar-only-go");
 
-    await packOnce(app, "pw123456");
-    assert.equal(app.value("pack-qr-goto"), "");
-    assert.equal(app.text("pack-qr-goto-note"), "");
-    assert.equal(app.text("pack-qr-index"), "1 / 16");
+    assert.match(app.text("pack-cimbar-only-note"), /묶음 2 만/);
+    assert.match(app.text("pack-cimbar-only-note"), /1~3 밖의 번호는 뺐습니다/);
   });
 
-  it("그림은 한 장씩 받아 온다", async () => {
-    // 조각 상한이 128장이라 전부 실어 보내면 응답이 메가바이트가 된다.
-    const asked = [];
+  it("전체로 돌아가면 모든 묶음을 다시 돈다", async () => {
+    const app = await boot({ cimbar_open: async () => cimbarPlan(3) });
+    await openPhone(app);
+    await app.type("pack-cimbar-only", "2");
+    await app.click("pack-cimbar-only-go");
+    await app.click("pack-cimbar-only-clear");
+
+    assert.equal(app.value("pack-cimbar-only"), "");
+    assert.equal(app.text("pack-cimbar-index"), "묶음 2 / 3");
+    assert.equal(app.visible("pack-cimbar-only-clear"), false);
+    assert.equal(app.text("pack-cimbar-eta"), "한 바퀴 약 3초");
+  });
+
+  it("속도를 바꾸면 예상 시간이 따라오고, 흘리는 중이면 바로 먹는다", async () => {
+    const app = await boot({ cimbar_open: async () => cimbarPlan(3, { framesNeeded: 400 }) });
+    await openPhone(app);
+    // 묶음마다 600 프레임, 세 묶음 1800 프레임 → 초당 15장이면 2분.
+    assert.equal(app.text("pack-cimbar-eta"), "한 바퀴 약 2분");
+
+    await app.click("pack-cimbar-start");
+    await app.select("pack-cimbar-fps", "10");
+    assert.equal(app.text("pack-cimbar-eta"), "한 바퀴 약 3분");
+    assert.deepEqual(app.sender.plays, [15, 10]);
+  });
+
+  it("전체 화면을 켜고 Esc 로 끈다", async () => {
+    const app = await boot();
+    await openPhone(app);
+    await app.click("pack-cimbar-fullscreen");
+
+    assert.deepEqual(app.fullscreen, [true]);
+    assert.equal(app.hook("pack-cimbar").dataset.fullscreen, "true");
+    assert.match(app.text("pack-cimbar-fullscreen"), /Esc/);
+
+    await app.key(null, "Escape");
+    assert.deepEqual(app.fullscreen, [true, false]);
+    assert.equal(app.hook("pack-cimbar").dataset.fullscreen, "false");
+    assert.equal(app.text("pack-cimbar-fullscreen"), "전체 화면");
+  });
+
+  it("전체 화면인 채로 탭을 떠나면 전체 화면도 끝낸다", async () => {
+    const app = await boot();
+    await openPhone(app);
+    await app.click("pack-cimbar-fullscreen");
+    await app.subtab("pack-result-tab", "text");
+
+    assert.deepEqual(app.fullscreen, [true, false]);
+  });
+
+  it("창이 가려지면 멈춘다", async () => {
+    const app = await boot();
+    await openPhone(app);
+    await app.click("pack-cimbar-start");
+    Object.defineProperty(app.window.document, "hidden", { value: true, configurable: true });
+    app.window.document.dispatchEvent(new app.window.Event("visibilitychange"));
+    await app.settle();
+
+    assert.equal(app.text("pack-cimbar-start"), "보내기 시작");
+    assert.ok(app.sender.pauses > 0);
+    assert.equal(app.sender.disposed, 0, "잠깐 가린 것이면 곧바로 이을 수 있게 워커는 살려 둔다");
+  });
+
+  it("다시 묶으면 지난 결과의 보내기가 남지 않는다", async () => {
+    // 남으면 *이전* 컨테이너를 새 결과인 줄 알고 폰에 보낸다.
+    const app = await boot();
+    await openPhone(app);
+    await app.click("pack-cimbar-start");
+    await app.frames(5);
+    await app.click("pack-submit");
+
+    assert.equal(app.sender.disposed, 1);
+    await app.subtab("pack-result-tab", "phone");
+    await app.click("pack-cimbar-start");
+    assert.equal(app.sender.loads.at(-1).skip, 0, "새 결과는 처음부터 보낸다");
+  });
+
+  it("묶기가 실패하면 보내기 패널도 사라진다", async () => {
     const app = await boot({
-      pack: async () => ({ ...PACK_RESULT, ...qrPlan(4) }),
-      qr_piece: async ({ index }) => {
-        asked.push(index);
-        return { ...qrPage(index), total: 4 };
+      pack: async () => {
+        throw { code: "Io", message: "쓸 수 없습니다" };
       },
     });
-    await packOnce(app, "pw123456");
-
-    // 첫 장은 묶기 응답에 실려 오므로 다시 묻지 않는다.
-    assert.ok(!asked.includes(1), `1번은 이미 받았다: ${asked}`);
-    // 대신 앞의 몇 장을 미리 받아 둔다 — 자동 넘김의 체류 시간 안에 그림이 도착해야 한다.
-    assert.ok(asked.includes(2), `미리 받아야 한다: ${asked}`);
-
-    await app.click("pack-qr-next");
-    assert.equal(app.attr("pack-qr-image", "src"), "data:image/png;base64,QRPNG2");
+    await packOnce(app);
+    assert.equal(app.visible("pack-cimbar"), false);
   });
 
-  it("다음·이전으로 장을 넘기고 양끝에서는 잠긴다", async () => {
-    const app = await boot({ pack: async () => ({ ...PACK_RESULT, ...qrPlan(3) }) });
-    await packOnce(app, "pw123456");
+  it("화면 코드를 그릴 수 없는 PC 면 텍스트로 옮기라고 알려 준다", async () => {
+    // WebView2 에서 WebGL 이 꺼져 있으면(원격 데스크톱 등) 워커가 뜨지 못한다.
+    const app = await boot({}, { sender: { failReady: "WebGL 을 쓸 수 없습니다" } });
+    await openPhone(app);
+    await app.click("pack-cimbar-start");
 
-    assert.equal(app.text("pack-qr-index"), "1 / 3");
-    assert.equal(app.hook("pack-qr-prev").disabled, true, "첫 장에서는 이전이 잠겨 있어야 한다");
-    assert.equal(app.hook("pack-qr-next").disabled, false);
-    // 첫 장에서 이전을 눌러도 뒤로 돌지 않는다.
-    await app.click("pack-qr-prev");
-    assert.equal(app.text("pack-qr-index"), "1 / 3");
-
-    await app.click("pack-qr-next");
-    assert.equal(app.text("pack-qr-index"), "2 / 3");
-    assert.equal(app.attr("pack-qr-image", "src"), "data:image/png;base64,QRPNG2");
-    assert.equal(app.hook("pack-qr-prev").disabled, false);
-
-    await app.click("pack-qr-next");
-    assert.equal(app.text("pack-qr-index"), "3 / 3");
-    // '다음' 이 잠기는 것이 "다 찍었다" 는 유일한 신호다.
-    assert.equal(app.hook("pack-qr-next").disabled, true);
-    // 끝에서 되돌아 감지도 않는다. 16장을 찍는 중에 1장으로 돌아가면 자리를 잃는다.
-    await app.click("pack-qr-next");
-    assert.equal(app.text("pack-qr-index"), "3 / 3");
-
-    await app.click("pack-qr-prev");
-    assert.equal(app.text("pack-qr-index"), "2 / 3");
+    assert.match(app.text("pack-cimbar-note"), /이 PC 에서는 화면 코드를 그릴 수 없습니다/);
+    assert.match(app.text("pack-cimbar-note"), /WebGL 을 쓸 수 없습니다/);
+    assert.match(app.text("pack-cimbar-note"), /텍스트로 보기/);
+    assert.equal(app.hook("pack-cimbar").dataset.state, "error");
+    assert.equal(app.hook("pack-cimbar-start").disabled, true);
+    assert.equal(app.sender.disposed, 1);
   });
 
-  it("장을 넘기면 그림 설명도 함께 바뀐다", async () => {
-    const app = await boot({ pack: async () => ({ ...PACK_RESULT, ...qrPlan(3) }) });
-    await packOnce(app, "pw123456");
-
-    assert.match(app.attr("pack-qr-image", "alt"), /3장 중 1번째/);
-    await app.click("pack-qr-next");
-    assert.match(app.attr("pack-qr-image", "alt"), /3장 중 2번째/);
-  });
-
-  it("장을 넘겨도 안내 문구는 그대로 있다", async () => {
-    const app = await boot({ pack: async () => ({ ...PACK_RESULT, ...qrPlan(3) }) });
-    await packOnce(app, "pw123456");
-
-    const before = app.text("pack-qr-note");
-    await app.click("pack-qr-next");
-    // 안내는 결과마다 한 번만 정한다. 넘길 때마다 다시 쓰면 읽는 도중에 문장이 바뀐다.
-    assert.equal(app.text("pack-qr-note"), before);
-  });
-
-  it("정해진 장수를 넘으면 크기와 한도와 이유를 말해 준다", async () => {
+  it("Rust 가 거절하면 그 문장을 그대로 띄운다", async () => {
     const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        dest: "C:\\out\\big.txt",
-        container_bytes: 2 * 1024 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-
-    // 자리를 없애면 "어제는 보였는데" 하고 고장으로 읽힌다. 자리는 두고 이유를 말한다.
-    assert.equal(app.visible("pack-qr"), true);
-    assert.equal(app.hook("pack-qr").dataset.state, "toobig");
-    assert.equal(app.visible("pack-qr-image"), false);
-    // `src=""` 는 문서 URL 을 다시 요청한다. 속성 자체가 없어야 한다.
-    assert.equal(app.attr("pack-qr-image", "src"), null);
-    assert.equal(app.visible("pack-qr-nav"), false);
-
-    const note = app.text("pack-qr-note");
-    assert.match(note, /2\.0 MB/, `실제 크기를 말해 줘야 한다: ${note}`);
-    // 반올림하면 "2.9 KB라서 2.9 KB 를 넘습니다" 가 되어 스스로 모순된다.
-    assert.match(note, /2,953 B/);
-    assert.match(note, /128장까지만/);
-    assert.match(note, /현실적이지 않습니다/, "왜 안 되는지가 빠지면 게으름으로 보인다");
-    // 묶기 자체는 성공했다. 경고로 뒤집지 않는다.
-    assert.equal(app.hook("pack-status").dataset.kind, "ok");
-  });
-
-  it("조각 모드에 담기면 스트림을 제안하지 않는다", async () => {
-    // 스트림은 기본 카메라로 찍어 붙여넣을 수 없다. 되는 쪽이 있으면 언제나 그쪽이 낫다.
-    const app = await boot({ pack: async () => ({ ...PACK_RESULT, ...qrPlan(3) }) });
-    await packOnce(app, "pw123456");
-    assert.equal(app.visible("pack-qr-stream"), false);
-  });
-
-  it("조각 모드에 안 담기면 스트림을 제안한다", async () => {
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-
-    assert.equal(app.visible("pack-qr-stream"), true);
-    // 조각 모드가 왜 안 되는지는 여전히 말해 준다.
-    assert.match(app.text("pack-qr-note"), /128장까지만/);
-  });
-
-  it("스트림은 프레임을 계속 흘려 보내고, 끝을 약속하지 않는다", async () => {
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-
-    app.hook("pack-qr-speed").value = "300";
-    await app.click("pack-qr-stream-start");
-
-    assert.equal(app.hook("pack-qr").dataset.state, "stream");
-    // 기본은 두 장이다. 한 화면에 두 프레임이 나란히 선다.
-    assert.deepEqual(app.tiles(), [
-      "data:image/png;base64,FRAME0",
-      "data:image/png;base64,FRAME1",
-    ]);
-    assert.equal(app.visible("pack-qr-stream-frame"), true);
-    assert.equal(app.visible("pack-qr-image"), false, "조각 모드의 그림판은 접혀 있어야 한다");
-    // 조각 모드의 넘기기는 뜻이 없다 — 끝이 없으므로 '다음' 도 없다.
-    assert.equal(app.visible("pack-qr-nav"), false);
-
-    const note = app.text("pack-qr-note");
-    assert.match(note, /317장/);
-    // 기본 카메라로 안 된다는 사실을 감추지 않는다.
-    assert.match(note, /기본 카메라로 찍어 붙여넣을 수 없습니다/);
-    // 예상 시간은 넘김 속도와 타일 수의 곱이라 그 둘이 붙어 있는 자리에서 적는다. 45분이
-    // 걸릴 일을 말없이 시작하지 않는다는 약속은 시작하자마자 그려지는 이 줄이 지킨다.
-    assert.match(app.text("pack-qr-tiles-note"), /한 바퀴에 약 \d+분/);
-
-    await app.wait(800);
-    // 보낸 장수만 세면 진행을 볼 수 없다. "한 바퀴" 대비로 적는다 — 그 양(frames_needed)은
-    // 폰도 같은 식으로 계산하므로 두 화면의 숫자가 같은 뜻을 갖는다.
-    const index = app.text("pack-qr-index");
-    assert.match(index, /^\d+ \/ 약 317 프레임$/, index);
-    const sent = Number(index.split(" ")[0]);
-    assert.ok(sent >= 2, `${sent}장만 보냈다`);
-    assert.match(app.text("pack-qr-stream-note"), /한 바퀴의 \d+%/);
-    assert.notEqual(app.tiles()[0], "data:image/png;base64,FRAME0");
-  });
-
-  it("한 화면에 1·2·4장을 세울 수 있다", async () => {
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-
-    await app.pickTiles(1);
-    await app.click("pack-qr-stream-start");
-    assert.deepEqual(app.tiles(), ["data:image/png;base64,FRAME0"]);
-    await app.click("pack-qr-stream-start");
-
-    await app.pickTiles(4);
-    await app.click("pack-qr-stream-start");
-    const four = app.tiles();
-    assert.equal(four.length, 4, `${four.length}장이 섰다`);
-    // 프레임 번호가 겹치면 폰이 셋을 중복으로 버린다. 넷 다 서로 달라야 한다.
-    assert.equal(new Set(four).size, 4, `번호가 겹쳤다: ${four.join(", ")}`);
-    // 4장은 한 줄로 늘어놓지 않는다 — 같은 폭에서 2×2 가 더 크게 담긴다.
-    assert.equal(app.hook("pack-qr-stream-grid").dataset.cols, "2");
-  });
-
-  it("타일을 늘려도 그림은 정수 배율로만 커진다", async () => {
-    // 배율에 소수점이 붙으면 모듈 폭이 3px/4px 로 들쭉날쭉해져 초점이 맞아도 안 읽힌다.
-    // 133모듈에서 한 장이면 4배(532px), 두 장이면 판을 넓혀도 3배(399px)가 한계다.
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-
-    await app.pickTiles(1);
-    await app.click("pack-qr-stream-start");
-    assert.deepEqual(app.tileWidths(), ["532px"]);
-    await app.click("pack-qr-stream-start");
-
-    await app.pickTiles(2);
-    await app.click("pack-qr-stream-start");
-    assert.deepEqual(app.tileWidths(), ["399px", "399px"]);
-    for (const width of app.tileWidths()) {
-      assert.equal(Number(width.replace("px", "")) % 133, 0, `${width} 가 정수 배율이 아니다`);
-    }
-  });
-
-  it("타일 수를 처리량으로 적어 준다 — 속도 조절과 같은 단위로", async () => {
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-    app.hook("pack-qr-stream-speed").value = "500";
-
-    await app.pickTiles(2);
-    // 500ms 에 두 장이면 초당 4.0장이다.
-    assert.match(app.text("pack-qr-tiles-note"), /초당 4\.0장/);
-    // 넘김 횟수가 그대로라는 것이 이 조작의 요지다. 그 말을 적어 둔다.
-    assert.match(app.text("pack-qr-tiles-note"), /넘김 횟수는 그대로/);
-
-    await app.pickTiles(1);
-    assert.match(app.text("pack-qr-tiles-note"), /초당 2\.0장/);
-  });
-
-  it("설정을 바꾸면 한 바퀴 시간도 같이 고쳐 준다", async () => {
-    // 시작할 때 `pack-qr-note` 에 적어 둔 숫자는 설정을 바꾸는 순간 거짓이 된다. 두 조작이
-    // 붙어 있는 자리에서 결과도 같이 보여야 어느 쪽을 만질지 정할 수 있다.
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-    // 스트림이 열리기 전에는 잴 것이 없다. 없는 숫자를 지어내지 않는다.
-    assert.doesNotMatch(app.text("pack-qr-tiles-note"), /한 바퀴에 약/);
-
-    app.hook("pack-qr-stream-speed").value = "1000";
-    await app.pickTiles(1);
-    await app.click("pack-qr-stream-start");
-    // 317프레임 × 1000ms ÷ 1장 = 317초 ≈ 5분.
-    assert.match(app.text("pack-qr-tiles-note"), /한 바퀴에 약 5분/);
-
-    await app.pickTiles(4);
-    // 같은 속도에 네 장이면 4분의 1이다.
-    assert.match(app.text("pack-qr-tiles-note"), /한 바퀴에 약 1분/);
-  });
-
-  it("폰이 못 따라오는 설정이면 그렇게 말해 준다", async () => {
-    // 초당 12장 언저리가 ML Kit 의 천장이다. 그 위로는 보낸 프레임이 그냥 지나가므로,
-    // 더 늘리는 것이 이득이 0 이 아니라 마이너스가 된다.
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-
-    app.hook("pack-qr-stream-speed").value = "300";
-    await app.pickTiles(2);
-    assert.doesNotMatch(app.text("pack-qr-tiles-note"), /천장을 넘어서/);
-
-    // 300ms 에 네 장이면 초당 13.3장 — 천장 위다.
-    await app.pickTiles(4);
-    assert.match(app.text("pack-qr-tiles-note"), /천장을 넘어서/);
-    assert.match(app.text("pack-qr-tiles-note"), /초당 n장/);
-  });
-
-  it("흘려 보내는 중에 타일 수를 바꾸면 다음 화면부터 먹는다", async () => {
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-
-    app.hook("pack-qr-stream-speed").value = "300";
-    await app.pickTiles(2);
-    await app.click("pack-qr-stream-start");
-    assert.equal(app.tiles().length, 2);
-
-    await app.pickTiles(4);
-    await app.wait(700);
-    assert.equal(app.tiles().length, 4, "바꾼 수가 다음 화면부터 서야 한다");
-    assert.equal(new Set(app.tiles()).size, 4);
-  });
-
-  it("타일 수만큼 한 번에 세므로 진행도 그만큼 빨리 찬다", async () => {
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-
-    app.hook("pack-qr-stream-speed").value = "300";
-    await app.pickTiles(4);
-    await app.click("pack-qr-stream-start");
-    await app.wait(700);
-
-    const index = app.text("pack-qr-index");
-    const sent = Number(index.split(" ")[0]);
-    // 세 화면이면 12장이다. 타이머 오차를 감안해 두 화면(8장)만 요구한다.
-    assert.ok(sent >= 8, `${sent}장만 보냈다 — 화면마다 4장이 나가야 한다`);
-    assert.equal(sent % 4, 0, `${sent}장 — 화면 단위로 떨어져야 한다`);
-  });
-
-  it("스트림을 멈추면 컨테이너를 붙잡고 있지 않는다", async () => {
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-
-    await app.click("pack-qr-stream-start");
-    assert.equal(app.text("pack-qr-stream-start"), "그만 보내기");
-
-    await app.click("pack-qr-stream-start");
-    assert.ok(app.called("qr_stream_close"), "붙잡고 있던 바이트를 놓아야 한다");
-    assert.equal(app.text("pack-qr-stream-start"), "스트림으로 보내기");
-    assert.equal(app.visible("pack-qr-image"), false);
-    assert.equal(app.visible("pack-qr-stream-frame"), false);
-    // 판에 남은 그림은 이미 지나간 프레임이다. 다음에 켤 때 한 박자 서 있으면 안 된다.
-    assert.deepEqual(app.tiles(), []);
-  });
-
-  it("빠르게 보내기를 켜야 300ms 아래가 열린다", async () => {
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-    });
-    await packOnce(app, "pw123456");
-
-    const speed = app.hook("pack-qr-stream-speed");
-    // 기본 하한은 초당 3회 아래에 있다 (WCAG 2.3.1).
-    assert.equal(speed.min, "300");
-    assert.equal(app.text("pack-qr-stream-fast-note"), "");
-
-    await app.check("pack-qr-stream-fast", true);
-    assert.equal(speed.min, "150");
-    // 켜도 저절로 빨라지지 않는다 — 열어 줄 뿐이다.
-    assert.equal(speed.value, "350");
-    // 무엇을 열었는지, 무엇이 위험한지, 왜 빨라지지 않을 수 있는지를 다 적는다.
-    const note = app.text("pack-qr-stream-fast-note");
-    assert.match(note, /150ms 까지 열었습니다/);
-    assert.match(note, /빛에 민감한/);
-    assert.match(note, /초당 n장/);
-
-    speed.value = "150";
-    speed.dispatchEvent(new app.window.Event("input", { bubbles: true }));
-    assert.equal(app.text("pack-qr-stream-speed-label"), "150ms");
-
-    // 끄면 열어 뒀던 구간에서 데리고 나온다. 안 그러면 토글이 거짓말이 된다.
-    await app.check("pack-qr-stream-fast", false);
-    assert.equal(speed.min, "300");
-    assert.equal(speed.value, "300");
-    assert.equal(app.text("pack-qr-stream-speed-label"), "300ms");
-    assert.equal(app.text("pack-qr-stream-fast-note"), "");
-  });
-
-  it("껐다 켜면 프레임 번호를 이어 간다", async () => {
-    // 폰은 번호로 중복을 가린다. 0번부터 다시 보내면 이미 모아 둔 것이 전부 중복으로 버려지고,
-    // 폰의 계기는 그 상태를 "PC 가 멈췄다" 고 거꾸로 읽는다.
-    const asked = [];
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-      qr_stream_frame: async ({ seq }) => {
-        asked.push(seq);
-        return { png_base64: `FRAME${seq}`, png_modules: 133 };
+      cimbar_open: async () => {
+        throw { code: "TooLarge", message: "128 MB 를 넘는 결과는 화면으로 보낼 수 없습니다." };
       },
     });
-    await packOnce(app, "pw123456");
+    await openPhone(app);
 
-    await app.click("pack-qr-stream-start");
-    await app.wait(800);
-    const sent = Number(app.text("pack-qr-index").split(" ")[0]);
-    assert.ok(sent >= 2, `${sent}장만 보냈다`);
-
-    await app.click("pack-qr-stream-start");
-    const restarted = asked.length;
-    await app.click("pack-qr-stream-start");
-
-    const after = asked.slice(restarted);
-    assert.ok(after.length > 0, "다시 켰는데 프레임을 만들지 않았다");
-    assert.ok(Math.min(...after) >= sent, `${Math.min(...after)}번으로 되돌아갔다 (${sent}장 보낸 뒤)`);
-    // 보낸 장수도 이어 간다 — 폰이 모아 둔 것을 살렸으므로 0% 로 되돌리면 거짓이 된다.
-    assert.ok(Number(app.text("pack-qr-index").split(" ")[0]) >= sent);
-    // 이어 간다는 사실은 프레임마다 바뀌는 줄이 아니라 결과 안내에 적힌다 (곧 덮이지 않게).
-    assert.match(app.text("pack-qr-note"), /이어서 보냅니다/);
+    assert.match(app.text("pack-cimbar-note"), /128 MB 를 넘는 결과는/);
+    assert.equal(app.hook("pack-cimbar-start").disabled, true);
+    assert.equal(app.visible("pack-cimbar-stage"), false);
   });
 
-  it("스트림은 그리는 자리에서 프레임을 기다리지 않는다", async () => {
-    // 만드는 시간이 체류 시간에 얹히면 슬라이더에 적힌 간격이 실제 간격이 아니게 된다.
-    // 그 오차는 빠른 구간에서 특히 크다 — 150ms 에 40ms 가 붙으면 27% 가 어긋난다.
+  it("다른 결과의 묶음이 오면 폰에 보내지 않는다", async () => {
+    const app = await boot({ cimbar_segment: async ({ index }) => envelope(index, "ffffffffffffffff") });
+    await openPhone(app);
+    await app.click("pack-cimbar-start");
+
+    assert.equal(app.sender.loads.length, 0);
+    assert.match(app.text("pack-cimbar-note"), /결과가 바뀌었습니다/);
+  });
+
+  it("탭에 들어왔다 바로 나가도 열기와 닫기가 엇갈리지 않는다", async () => {
+    // 닫기가 열기보다 먼저 Rust 에 닿으면, 늦게 끝난 열기가 컨테이너를 다시 붙잡고 놓지 않는다.
+    let finishOpen;
     const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 400 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_omitted: true,
-      }),
-      qr_stream_frame: async ({ seq }) => {
-        await new Promise((resolve) => setTimeout(resolve, 40));
-        return { png_base64: `FRAME${seq}`, png_modules: 133 };
-      },
+      cimbar_open: () =>
+        new Promise((resolve) => {
+          finishOpen = () => resolve(cimbarPlan(1));
+        }),
     });
     await packOnce(app, "pw123456");
+    await app.subtab("pack-result-tab", "phone");
+    await app.subtab("pack-result-tab", "text");
+    assert.equal(app.called("cimbar_close"), false, "열기가 끝나기 전에는 닫기를 보내지 않는다");
 
-    await app.check("pack-qr-stream-fast", true);
-    const speed = app.hook("pack-qr-stream-speed");
-    speed.value = "150";
-    speed.dispatchEvent(new app.window.Event("input", { bubbles: true }));
-
-    await app.click("pack-qr-stream-start");
-    await app.wait(900);
-
-    // 150ms 라면 900ms 에 6장 언저리다. 만드는 40ms 가 매번 얹혔다면 190ms 라 4장에 그친다.
-    const sent = Number(app.text("pack-qr-index").split(" ")[0]);
-    assert.ok(sent >= 5, `150ms 로 900ms 를 돌았는데 ${sent}장만 보냈다`);
+    finishOpen();
+    await app.settle();
+    const names = app.calls.map((c) => c.name);
+    assert.ok(names.lastIndexOf("cimbar_close") > names.lastIndexOf("cimbar_open"));
+    assert.equal(app.visible("pack-cimbar-nav"), false);
   });
 
-  it("한도를 알려 주지 않은 응답에도 0 B 같은 숫자를 지어내지 않는다", async () => {
-    const app = await boot({
-      pack: async () => ({
-        ...PACK_RESULT,
-        container_bytes: 2 * 1024 * 1024,
-        qr_plan: null,
-        qr_first: null,
-        qr_limit_bytes: undefined,
-        qr_limit_pieces: undefined,
-      }),
-    });
-    await packOnce(app, "pw123456");
-
-    const note = app.text("pack-qr-note");
-    assert.match(note, /2\.0 MB/);
-    assert.doesNotMatch(note, /0 B|0장/, `모르는 한도를 지어내면 안 된다: ${note}`);
-  });
-
-  it("다시 묶기 전에는 지난 QR 이 남지 않는다", async () => {
-    const app = await boot({ pack: async () => ({ ...PACK_RESULT, ...qrPlan(3) }) });
-    await packOnce(app, "pw123456");
-    await app.click("pack-qr-next");
-    assert.equal(app.visible("pack-qr"), true);
-
-    await app.click("pack-clear");
-
-    // 지난 그림이 남으면 *이전* 컨테이너를 새 결과인 줄 알고 찍어 보낸다.
-    assert.equal(app.visible("pack-qr"), false);
-    assert.equal(app.attr("pack-qr-image", "src"), null);
-    assert.equal(app.text("pack-qr-index"), "");
-    assert.equal(app.hook("pack-qr-next").disabled, true);
-  });
-
-  it("작업 중에는 QR 넘기기도 잠긴다", async () => {
-    // QR 이 떠 있는 상태를 유지한 채 다른 작업을 붙잡아 둔다 — 묶기를 다시 걸면 QR 이 먼저
+  it("작업 중에는 보내기 조작도 잠긴다", async () => {
+    // 결과가 떠 있는 상태를 유지한 채 다른 작업을 붙잡아 둔다 — 묶기를 다시 걸면 결과가 먼저
     // 치워지므로, 풀기를 끝나지 않는 상태로 세워 두고 확인한다.
     const app = await boot({
-      pack: async () => ({ ...PACK_RESULT, ...qrPlan(3) }),
+      cimbar_open: async () => cimbarPlan(3),
       unpack_text: () => new Promise(() => {}),
     });
-    await packOnce(app, "pw123456");
-    assert.equal(app.hook("pack-qr-next").disabled, false);
+    await openPhone(app);
+    assert.equal(app.hook("pack-cimbar-next").disabled, false);
 
-    await app.click("pack-qr-next");
-    // 훅은 패널이 감춰져 있어도 문서 전체에서 찾는다. 다른 풀기 테스트와 같은 방식이다.
     await app.paste("unpack-text", ARMOR_TEXT);
     await app.click("unpack-dest-pick");
     await app.click("unpack-submit");
 
     assert.equal(app.window.document.body.dataset.busy, "true");
-    assert.equal(app.hook("pack-qr-next").disabled, true);
-    assert.equal(app.hook("pack-qr-prev").disabled, true);
+    for (const hook of [
+      "pack-cimbar-start",
+      "pack-cimbar-prev",
+      "pack-cimbar-next",
+      "pack-cimbar-fullscreen",
+      "pack-cimbar-fps",
+      "pack-cimbar-only-go",
+    ]) {
+      assert.equal(app.hook(hook).disabled, true, `${hook} 이 열려 있다`);
+    }
+  });
+});
+
+describe("QR 한 장 — 기본 카메라용 보조", () => {
+  it("작은 결과에는 기본 카메라용 QR 한 장을 함께 준다", async () => {
+    const app = await boot();
+    await packOnce(app);
+    await app.subtab("pack-result-tab", "phone");
+
+    assert.equal(app.visible("pack-qr-single"), true);
+    assert.equal(app.visible("pack-qr-frame"), false, "기본은 화면 코드다");
+    assert.equal(app.attr("pack-qr-image", "src"), null);
+  });
+
+  it("켜면 QR 을 정수 배율로 보여 주고 화면 코드는 감춘다", async () => {
+    const app = await boot();
+    await packOnce(app);
+    await app.subtab("pack-result-tab", "phone");
+    await app.check("pack-qr-single-toggle", true);
+
+    assert.equal(app.visible("pack-qr-frame"), true);
+    assert.equal(app.attr("pack-qr-image", "src"), "data:image/png;base64,QRPNG1");
+    // floor(560 / 100) = 5 → 500px. 배율에 소수점이 붙으면 모듈 폭이 들쭉날쭉해진다.
+    assert.equal(app.hook("pack-qr-image").style.width, "500px");
+    assert.match(app.text("pack-qr-note"), /1,024 B/);
+    assert.match(app.text("pack-qr-note"), /기본 카메라/);
+    assert.equal(app.visible("pack-cimbar-stage"), false, "두 그림이 함께 서 있으면 폰이 엉뚱한 쪽을 잡는다");
+    assert.equal(app.hook("pack-cimbar-fullscreen").disabled, true);
+  });
+
+  it("QR 을 보는 동안 흘리던 화면 코드는 멈추고, 다시 시작하면 QR 을 접는다", async () => {
+    const app = await boot();
+    await packOnce(app);
+    await app.subtab("pack-result-tab", "phone");
+    await app.click("pack-cimbar-start");
+    await app.check("pack-qr-single-toggle", true);
+    assert.equal(app.text("pack-cimbar-start"), "보내기 시작");
+
+    await app.click("pack-cimbar-start");
+    assert.equal(app.visible("pack-qr-frame"), false);
+    assert.equal(app.hook("pack-qr-single-toggle").checked, false);
+    assert.equal(app.visible("pack-cimbar-stage"), true);
+  });
+
+  it("끄면 그림을 지운다", async () => {
+    const app = await boot();
+    await packOnce(app);
+    await app.subtab("pack-result-tab", "phone");
+    await app.check("pack-qr-single-toggle", true);
+    await app.check("pack-qr-single-toggle", false);
+
+    assert.equal(app.visible("pack-qr-frame"), false);
+    assert.equal(app.attr("pack-qr-image", "src"), null);
+    assert.equal(app.text("pack-qr-note"), "");
+  });
+
+  it("한 장에 담기지 않는 결과에는 QR 을 내밀지 않는다", async () => {
+    const app = await boot({ pack: async () => ({ ...PACK_RESULT, qr_single: null }) });
+    await packOnce(app);
+    await app.subtab("pack-result-tab", "phone");
+
+    assert.equal(app.visible("pack-qr-single"), false);
+  });
+
+  it("다시 묶기 전에는 지난 QR 이 남지 않는다", async () => {
+    const app = await boot();
+    await packOnce(app);
+    await app.subtab("pack-result-tab", "phone");
+    await app.check("pack-qr-single-toggle", true);
+    await app.click("pack-clear");
+
+    assert.equal(app.visible("pack-qr-single"), false);
+    assert.equal(app.attr("pack-qr-image", "src"), null);
+  });
+});
+
+describe("벤더 — libcimbar", () => {
+  // 두 앱이 같은 WASM 을 써야 PC 가 그린 것을 폰이 읽는다. 한쪽만 올리면 프레임 모양이 어긋나도
+  // 단위 테스트는 모두 통과한다 — 여기서 붙잡는다.
+  const vendor = (side) => path.join(root, side, "vendor", "cimbar");
+  const notice = fs.readFileSync(path.join(vendor("src"), "NOTICE.md"), "utf8");
+
+  for (const file of fs.readdirSync(vendor("src")).filter((f) => /^cimbar_js\..*\.(js|wasm)$/.test(f))) {
+    it(`${file} 는 NOTICE.md 에 적힌 해시와 같고 폰 쪽 사본과도 같다`, () => {
+      const pc = fs.readFileSync(path.join(vendor("src"), file));
+      const phone = fs.readFileSync(path.join(vendor("mobile/www"), file));
+      const digest = crypto.createHash("sha256").update(pc).digest("hex");
+      assert.ok(notice.includes(digest), `NOTICE.md 에 ${file} 의 sha256(${digest})이 없다`);
+      assert.ok(pc.equals(phone), "PC 와 폰의 사본이 다르다");
+    });
+  }
+
+  it("송신 워커가 실제로 있는 글루 파일을 부른다", () => {
+    const worker = fs.readFileSync(path.join(root, "src", "cimbar-send-worker.js"), "utf8");
+    const glue = worker.match(/CIMBAR_GLUE = "([^"]+)"/)?.[1];
+    assert.ok(glue, "CIMBAR_GLUE 를 찾지 못했다");
+    assert.ok(fs.existsSync(path.join(root, "src", glue)), `${glue} 가 없다`);
+  });
+
+  it("CSP 가 WASM 과 워커를 허용한다", () => {
+    const conf = JSON.parse(fs.readFileSync(path.join(root, "src-tauri", "tauri.conf.json"), "utf8"));
+    const csp = conf.app.security.csp;
+    assert.match(csp, /script-src[^;]*'wasm-unsafe-eval'/);
+    assert.match(csp, /worker-src 'self'/);
+    assert.doesNotMatch(csp, /'unsafe-eval'/, "WASM 을 위해 eval 전체를 열지 않는다");
+  });
+
+  it("전체 화면 권한이 있다", () => {
+    const caps = JSON.parse(
+      fs.readFileSync(path.join(root, "src-tauri", "capabilities", "default.json"), "utf8"),
+    );
+    assert.ok(caps.permissions.includes("core:window:allow-set-fullscreen"));
+  });
+
+  it("index.html 이 송신기를 main.js 보다 먼저 싣는다", () => {
+    const sender = html.indexOf('src="./cimbar-send.js"');
+    const main = html.indexOf('src="./main.js"');
+    assert.ok(sender !== -1 && sender < main);
   });
 });
 

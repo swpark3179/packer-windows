@@ -138,7 +138,7 @@
         <!--
           결과를 어떻게 옮길지 고르는 자리.
 
-          묶기 **전에** 저장 위치를 묻지 않는 이유가 여기 있다. 텍스트로 부칠지 QR 로 비출지는
+          묶기 **전에** 저장 위치를 묻지 않는 이유가 여기 있다. 텍스트로 부칠지 휴대폰에 비출지는
           결과가 얼마나 큰지를 알아야 정할 수 있고, 그 크기는 묶어 봐야 나온다. 그래서 결과는
           먼저 임시 폴더에 앉고(`commands::PackedSlot`), 저장은 아래 텍스트 탭에서 사람이
           고를 때 일어난다.
@@ -159,11 +159,11 @@
               type="button"
               class="subtab"
               data-pk="pack-result-tab"
-              data-result="qr"
+              data-result="phone"
               role="tab"
               aria-selected="false"
             >
-              QR 코드
+              휴대폰으로 보내기
             </button>
           </nav>
 
@@ -195,155 +195,110 @@
             </div>
           </div>
 
-          <div data-pk="pack-result-panel" data-result="qr" role="tabpanel" aria-label="QR 코드" hidden>
-        <div class="qr" data-pk="pack-qr" hidden>
-          <div class="output-head">
-            <span class="field-label">QR 코드 (휴대폰으로 스캔)</span>
-            <div class="qr-nav" data-pk="pack-qr-nav" role="group" aria-label="QR 코드 넘기기" hidden>
-              <!--
-                자동 넘김. 한 바퀴 돌고 마지막 장에서 멈춘다 — '다음' 이 잠기는 것이 "다 찍었다"
-                는 유일한 신호라서, 무한히 돌면 그 신호가 사라진다.
-              -->
-              <button type="button" class="btn btn-quiet" data-pk="pack-qr-play" aria-pressed="false">
-                자동 넘김
-              </button>
-              <label class="qr-speed">
-                <span class="sr-only">넘김 속도</span>
-                <!--
-                  하한 300ms: ML Kit 이 심볼 하나를 안정적으로 잡는 시간이자, 화면을 채운
-                  고대비 그림이 초당 3회를 넘겨 바뀌지 않게 하는 선이다 (WCAG 2.3.1).
-                -->
-                <input
-                  type="range"
-                  data-pk="pack-qr-speed"
-                  min="300"
-                  max="1500"
-                  step="50"
-                  value="350"
-                />
-                <span class="qr-speed-label tnum" data-pk="pack-qr-speed-label">350ms</span>
-              </label>
-              <button type="button" class="btn btn-quiet" data-pk="pack-qr-prev">이전</button>
-              <span
-                class="qr-index tnum"
-                data-pk="pack-qr-index"
-                aria-live="polite"
-                aria-atomic="true"
-              ></span>
-              <button type="button" class="btn btn-quiet" data-pk="pack-qr-next">다음</button>
-            </div>
-          </div>
-          <div class="qr-frame">
-            <img
-              class="qr-image"
-              data-pk="pack-qr-image"
-              alt="묶은 결과 텍스트를 담은 QR 코드"
-              draggable="false"
-              hidden
-            />
-          </div>
-
-          <!--
-            스트림 타일 판. 조각 모드의 그림판(위)과 자리를 나눠 쓰지 않는다 — 한쪽은 한 장을
-            갈아 끼우고 다른 쪽은 여러 장을 동시에 세우므로, 같은 <img> 를 돌려 쓰면 배율 계산이
-            두 모드에서 서로를 덮어쓴다. 타일은 main.js 가 개수에 맞춰 만들어 넣는다.
-          -->
-          <div class="qr-frame qr-stream-frame" data-pk="pack-qr-stream-frame" hidden>
-            <div class="qr-tile-grid" data-pk="pack-qr-stream-grid"></div>
-          </div>
-
-          <!--
-            놓친 장 부르기. 폰이 "남은 순번 3, 7, 12~15" 라고 알려 주면 그 글자를 그대로 넣어
-            그 장들만 불러낸다 — 한 바퀴를 통째로 다시 돌지 않아도 된다.
-            여러 장을 넣으면 그 목록만 되풀이해 돈다 (main.js 의 applyQrGoto 참고).
-          -->
-          <div class="qr-jump" data-pk="pack-qr-jump" hidden>
-            <label class="sr-only" for="pack-qr-goto">놓친 장 번호</label>
-            <input
-              class="input"
-              id="pack-qr-goto"
-              data-pk="pack-qr-goto"
-              type="text"
-              autocomplete="off"
-              spellcheck="false"
-              placeholder="놓친 장 번호 (예: 3, 7, 12~15)"
-            />
-            <button type="button" class="btn btn-quiet" data-pk="pack-qr-goto-go">그 장 보기</button>
-            <button type="button" class="btn btn-quiet" data-pk="pack-qr-goto-clear" hidden>
-              전체로 돌아가기
-            </button>
-          </div>
-          <p class="qr-note qr-jump-note tnum" data-pk="pack-qr-goto-note"></p>
-
-          <p class="qr-note tnum" data-pk="pack-qr-note"></p>
-
-          <!--
-            스트림 모드. 조각 모드에 담기지 않는 크기일 때만 나온다.
-            이 QR 은 기본 카메라로 찍어 붙여넣을 수 없다 — 그 사실을 감추지 않는다.
-          -->
-          <div class="qr-stream" data-pk="pack-qr-stream" hidden>
-            <button type="button" class="btn btn-quiet" data-pk="pack-qr-stream-start">
-              스트림으로 보내기
-            </button>
-
+          <div data-pk="pack-result-panel" data-result="phone" role="tabpanel" aria-label="휴대폰으로 보내기" hidden>
             <!--
-              스트림 전용 속도. 조각 모드의 슬라이더(pack-qr-speed)는 .qr-nav 안에 있어서 이
-              모드에서는 아예 뜨지 않는다 — 끝이 없는 스트림에 '이전·다음' 이 없기 때문이다.
-              그래서 여기 하나를 따로 둔다.
+              화면 코드(cimbar)로 보낸다. 휴대폰의 Packer 앱이 카메라로 받는다.
+
+              크기에 따라 갈래가 갈리지 않는다. 6 MiB 를 넘으면 묶음으로 나눠 차례로 보여 줄 뿐이고,
+              그때만 묶음 넘기기(pack-cimbar-nav)와 '남은 묶음만' 칸이 나온다. 수명과 상태는
+              main.js 의 openCimbar 위에 적어 두었다.
             -->
-            <div class="qr-stream-tune">
-              <label class="qr-speed">
-                <span class="sr-only">프레임 넘김 속도</span>
+            <div class="cimbar" data-pk="pack-cimbar" hidden>
+              <div class="output-head">
+                <span class="field-label">휴대폰으로 보내기 (Packer 앱으로 비추기)</span>
+                <div class="cimbar-controls">
+                  <button type="button" class="btn btn-primary" data-pk="pack-cimbar-start" aria-pressed="false">
+                    보내기 시작
+                  </button>
+                  <label class="cimbar-fps">
+                    <span>속도</span>
+                    <!-- 값은 main.js 의 CIMBAR_FPS_CHOICES 와 같아야 한다. -->
+                    <select class="input" data-pk="pack-cimbar-fps">
+                      <option value="10">초당 10장</option>
+                      <option value="15" selected>초당 15장</option>
+                      <option value="20">초당 20장</option>
+                    </select>
+                  </label>
+                  <span class="cimbar-eta tnum" data-pk="pack-cimbar-eta"></span>
+                  <button type="button" class="btn btn-quiet" data-pk="pack-cimbar-fullscreen">전체 화면</button>
+                </div>
+              </div>
+
+              <!--
+                코드 판. 어두운 테마든 밝은 테마든 **검은 바탕**이다 — cimbar 코드 자체가 검은 바탕
+                위에 색 타일을 그리고, 모서리 표지(흰 사각형)가 검은 테두리 안에 서야 휴대폰이 코드의
+                네 귀를 찾는다. 캔버스는 cimbar-send.js 가 '보내기 시작' 때 만들어 넣는다.
+              -->
+              <div class="cimbar-stage" data-pk="pack-cimbar-stage">
+                <p class="cimbar-placeholder" data-pk="pack-cimbar-placeholder">
+                  '보내기 시작' 을 누르면 여기에 화면 코드가 나옵니다.
+                </p>
+              </div>
+
+              <p class="cimbar-status tnum" data-pk="pack-cimbar-status"></p>
+
+              <div class="cimbar-nav" data-pk="pack-cimbar-nav" role="group" aria-label="묶음 넘기기" hidden>
+                <button type="button" class="btn btn-quiet" data-pk="pack-cimbar-prev">이전 묶음</button>
+                <span
+                  class="cimbar-index tnum"
+                  data-pk="pack-cimbar-index"
+                  aria-live="polite"
+                  aria-atomic="true"
+                ></span>
+                <button type="button" class="btn btn-quiet" data-pk="pack-cimbar-next">다음 묶음</button>
+                <label class="cimbar-auto">
+                  <input type="checkbox" data-pk="pack-cimbar-auto" checked />
+                  <span>자동 넘김</span>
+                </label>
+              </div>
+
+              <!--
+                남은 묶음만 보내기. 폰이 "남은 묶음 2, 5~7" 이라고 알려 주면 그 글자를 그대로 넣는다.
+              -->
+              <div class="cimbar-only" data-pk="pack-cimbar-only-row" hidden>
+                <label class="sr-only" for="pack-cimbar-only">남은 묶음 번호</label>
                 <input
-                  type="range"
-                  data-pk="pack-qr-stream-speed"
-                  min="300"
-                  max="1500"
-                  step="50"
-                  value="350"
+                  class="input"
+                  id="pack-cimbar-only"
+                  data-pk="pack-cimbar-only"
+                  type="text"
+                  autocomplete="off"
+                  spellcheck="false"
+                  placeholder="남은 묶음 번호 (예: 2, 5~7)"
                 />
-                <span class="qr-speed-label tnum" data-pk="pack-qr-stream-speed-label">350ms</span>
-              </label>
-              <!--
-                빠른 구간은 **켜야 열린다.** 스트림은 한 프레임을 놓쳐도 다음 프레임이 대신하므로
-                조각 모드보다 훨씬 빨리 넘겨도 되지만, 초당 3회를 넘겨 바뀌는 고대비 그림은
-                WCAG 2.3.1 이 경고하는 구간이다. 그 선을 넘는 것은 사람이 알고 넘어야 한다.
-              -->
-              <label class="qr-fast">
-                <input type="checkbox" data-pk="pack-qr-stream-fast" />
-                <span>빠르게 보내기</span>
-              </label>
+                <button type="button" class="btn btn-quiet" data-pk="pack-cimbar-only-go">그 묶음만 보내기</button>
+                <button type="button" class="btn btn-quiet" data-pk="pack-cimbar-only-clear" hidden>
+                  전체로 돌아가기
+                </button>
+              </div>
+              <p class="cimbar-hint cimbar-only-note tnum" data-pk="pack-cimbar-only-note"></p>
+
+              <p class="cimbar-note tnum" data-pk="pack-cimbar-note"></p>
+              <p class="cimbar-hint">
+                코드는 초당 여러 번 바뀌며 깜빡입니다. 빛에 민감하다면 화면을 직접 보지 말고 휴대폰만
+                비춰 두세요.
+              </p>
 
               <!--
-                한 화면에 몇 장을 세울지. 카메라 프레임은 16:9 인데 QR 은 정사각형이라 한 장만
-                띄우면 좌우가 통째로 논다 — 두 장을 나란히 세우면 심볼 한 변이 11% 작아지는
-                대신 한 번에 두 프레임이 들어간다.
-
-                넘김 **횟수**는 그대로다. 그래서 속도를 올리는 것과 달리 롤링 셔터가 찢는 비율도,
-                초당 몇 번 바뀌는지(WCAG 2.3.1)도 늘지 않는다.
+                기본 카메라용 QR 한 장. 아주 작은 결과에만 나온다 (Rust 의 qr::SOURCE_LIMIT).
+                Packer 앱이 없는 휴대폰에서도 텍스트를 읽어 붙여넣을 수 있게 남겨 둔 보조 길이다.
               -->
-              <fieldset class="qr-tiles">
-                <legend class="sr-only">한 화면에 띄울 QR 수</legend>
-                <label class="qr-tile-choice">
-                  <input type="radio" name="pack-qr-tiles" data-pk="pack-qr-tile" value="1" />
-                  <span>1장</span>
+              <div class="qr" data-pk="pack-qr-single" hidden>
+                <label class="cimbar-auto">
+                  <input type="checkbox" data-pk="pack-qr-single-toggle" />
+                  <span>기본 카메라용 QR 한 장으로 보기</span>
                 </label>
-                <label class="qr-tile-choice">
-                  <input type="radio" name="pack-qr-tiles" data-pk="pack-qr-tile" value="2" checked />
-                  <span>2장</span>
-                </label>
-                <label class="qr-tile-choice">
-                  <input type="radio" name="pack-qr-tiles" data-pk="pack-qr-tile" value="4" />
-                  <span>4장</span>
-                </label>
-              </fieldset>
+                <div class="qr-frame" data-pk="pack-qr-frame" hidden>
+                  <img
+                    class="qr-image"
+                    data-pk="pack-qr-image"
+                    alt="묶은 결과 텍스트를 담은 QR 코드"
+                    draggable="false"
+                  />
+                </div>
+                <p class="qr-note tnum" data-pk="pack-qr-note"></p>
+              </div>
             </div>
-            <p class="qr-note qr-jump-note tnum" data-pk="pack-qr-tiles-note"></p>
-            <p class="qr-note qr-jump-note tnum" data-pk="pack-qr-stream-fast-note"></p>
-
-            <p class="qr-note tnum" data-pk="pack-qr-stream-note"></p>
-          </div>
-        </div>
           </div>
         </div>
       </section>
@@ -433,6 +388,8 @@
       </div>
     </template>
 
+    <!-- 송신기를 먼저 싣는다. main.js 는 `window.PackerCimbarSender` 만 안다. -->
+    <script src="./cimbar-send.js"></script>
     <script src="./main.js"></script>
   </body>
 </html>

@@ -32,11 +32,11 @@ use zeroize::Zeroize;
 
 use crate::archive::{self, Tick};
 use crate::armor::{self, ArmorReader, ArmorWriter};
+use crate::cimbar;
 use crate::container::{self, ContainerReader, ContainerWriter, Header};
 use crate::crypto;
 use crate::error::{Error, Result};
 use crate::qr;
-use crate::qrstream;
 use crate::safepath;
 
 pub const EVENT_PACK: &str = "pack-progress";
@@ -58,16 +58,6 @@ const TEXT_PREVIEW_LIMIT: u64 = 2 * 1024 * 1024;
 
 /// 클립보드로 넘길 상한. 이보다 크면 대부분의 에디터가 붙여넣기에서 버티지 못한다.
 const CLIPBOARD_LIMIT: u64 = 64 * 1024 * 1024;
-
-/// QR 로 만들어 볼 만한 컨테이너 크기 상한.
-///
-/// 정확한 판정은 [`qr::plan`] 이 실제 인코딩으로 하지만, 2 MiB 텍스트를 붙잡고 조각을 세지
-/// 않도록 여기서 먼저 자른다.
-///
-/// **이 값이 [`qr::MAX_PIECES`] 와 함께 움직이지 않으면 조각 상한을 올려도 아무 일이 일어나지
-/// 않는다** — 여기서 먼저 잘리기 때문이다. 조각 상한 64장에 담기는 컨테이너가 실측 약
-/// 137 KiB 이고 armor 가 4/3 배로 늘리므로, 그보다 넉넉히 위에 둔다.
-const QR_SOURCE_LIMIT: u64 = 256 * 1024;
 
 // ---------------------------------------------------------------- 진행률
 
@@ -349,19 +339,9 @@ pub struct PackOutcome {
     /// 화면에 바로 띄울 armor 텍스트. 너무 크면 `None` 이고 `preview_omitted` 가 참이 된다.
     pub preview: Option<String>,
     pub preview_omitted: bool,
-    /// 스마트폰 카메라로 찍어 옮길 수 있는 QR 조각의 **요약**. 몇 장인지와 어떤 크기인지만
-    /// 담는다. 그림은 [`qr_piece`] 로 한 장씩 꺼내 간다 — 뷰어는 한 번에 한 장만 보여 주고,
-    /// 조각 상한이 64장이라 전부 실어 보내면 응답이 수백 KiB 가 된다.
-    ///
-    /// 조각이 `qr_limit_pieces` 를 넘으면 `None` 이고 `qr_omitted` 가 참이 된다.
-    pub qr_plan: Option<qr::QrPlanInfo>,
-    /// 첫 장만 함께 실어 보낸다. 결과가 뜨자마자 보여 줄 수 있어 왕복 한 번을 아낀다.
-    pub qr_first: Option<qr::QrImage>,
-    pub qr_omitted: bool,
-    /// QR 한 장에 담기는 최대 바이트와 최대 장수. 화면의 안내 문구가 그대로 쓴다 —
-    /// 상수를 JS 에 한 번 더 적어 두면 언젠가 어긋난다.
-    pub qr_limit_bytes: usize,
-    pub qr_limit_pieces: usize,
+    /// 폰의 **기본 카메라** 로 읽을 수 있는 QR 한 장. 컨테이너가 한 장에 들어갈 만큼 작을 때만
+    /// 있다. 화면 전송의 본길은 cimbar 다 ([`cimbar_open`]) — 이건 앱이 없는 폰을 위한 곁길이다.
+    pub qr_single: Option<qr::QrImage>,
 }
 
 /// 마지막으로 묶어 낸 컨테이너가 놓인 자리.
@@ -412,143 +392,80 @@ impl PackedSlot {
     }
 }
 
-/// 마지막으로 묶은 결과의 QR 나눔.
-///
-/// 그림을 미리 다 그려 응답에 싣는 대신, 나눔만 여기 붙잡아 두고 뷰어가 장을 넘길 때마다 한
-/// 장씩 그려 준다 ([`qr_piece`]). 조각 상한이 64장이라 전부 실으면 응답이 수백 KiB 가 되고,
-/// 상한을 더 올리면 곧 메가바이트가 된다.
-///
-/// **담고 있는 것은 armor 텍스트 조각들이고, 그건 이미 암호화된 바이트다.** 평문도 암호도 여기
-/// 들어오지 않는다 — 그 둘은 여전히 어디에도 남기지 않는다.
-#[derive(Default)]
-pub struct QrSlot(Mutex<Option<qr::QrPlan>>);
+// ---------------------------------------------------------------- 화면 전송 (cimbar)
 
-impl QrSlot {
-    fn put(&self, plan: Option<qr::QrPlan>) {
-        // 잠금이 깨졌다면 담고 있던 나눔을 버리고 새것으로 채운다. QR 그림 하나 때문에 앱을
-        // 죽일 이유가 없다.
+/// 지금 화면 전송으로 내보내고 있는 컨테이너.
+///
+/// 담는 것은 **암호화된 컨테이너 바이트**다 (armor 를 벗긴 것). 평문도 암호도 여기 들어오지 않는다.
+#[derive(Default)]
+pub struct CimbarSlot(Mutex<Option<cimbar::Segments>>);
+
+impl CimbarSlot {
+    fn put(&self, segments: Option<cimbar::Segments>) {
         match self.0.lock() {
-            Ok(mut slot) => *slot = plan,
-            Err(poisoned) => *poisoned.into_inner() = plan,
+            Ok(mut slot) => *slot = segments,
+            Err(poisoned) => *poisoned.into_inner() = segments,
         }
     }
 }
 
-/// QR 조각 한 장을 그려 준다. `index` 는 1부터 센다.
-///
-/// 뷰어가 장을 넘길 때마다 부른다. 앞뒤 몇 장을 미리 받아 두므로 자동 넘김의 체류 시간 안에
-/// 넉넉히 들어온다.
-#[tauri::command]
-pub async fn qr_piece(app: AppHandle, index: usize) -> Result<qr::QrImage> {
-    blocking(move || {
-        let slot = app.state::<QrSlot>();
-        let guard = slot
-            .0
-            .lock()
-            .map_err(|_| Error::Internal("QR 나눔을 읽을 수 없습니다".to_string()))?;
-        guard
-            .as_ref()
-            .ok_or_else(|| Error::Internal("보여 줄 QR 이 없습니다".to_string()))?
-            .image(index)
-    })
-    .await
-}
-
-// ---------------------------------------------------------------- QR 스트림
-
-/// 지금 내보내고 있는 스트림.
-///
-/// 조각 모드의 [`QrSlot`] 과 같은 자리다. 담는 것은 **암호화된 컨테이너 바이트**이고, 평문도
-/// 암호도 여기 들어오지 않는다.
-#[derive(Default)]
-pub struct StreamSlot(Mutex<Option<qrstream::Encoder>>);
-
-/// 스트림을 열 때 화면이 받는 것.
-#[derive(Serialize)]
-pub struct StreamOpened {
-    #[serde(flatten)]
-    pub info: qrstream::StreamInfo,
-    /// 프레임 하나를 그린 심볼의 한 변(모듈 수). 화면이 배율을 정하는 데 쓴다.
-    pub png_modules: usize,
-    /// 블록 수에 8% 남짓을 더한 값 — 대략 이만큼 보내면 폰이 다 푼다.
-    ///
-    /// PC 는 예상 시간과 "한 바퀴의 몇 %" 를 이걸로 적고, **폰도 같은 식을 갖고 있다**
-    /// (`mobile/www/stream.js` 의 `framesNeeded`). 폰은 이 값을 받지 못하므로(프레임 헤더에
-    /// 없다) 스스로 계산하는데, 두 식이 어긋나면 같은 스트림을 두고 두 화면이 다른 진행을
-    /// 말하게 된다. 아래 계산을 고치면 그쪽도 함께 고쳐야 한다.
-    pub frames_needed: usize,
-}
-
-/// 컨테이너 파일을 열어 스트림 인코더를 세운다.
-///
-/// armor 텍스트가 아니라 **되돌린 원시 바이트**를 흘린다. Base64 를 한 겹 벗기면 프레임마다
-/// 33% 를 더 담을 수 있고, 폰이 마지막에 다시 armor 로 감싸면 `.txt` 는 똑같이 나온다.
-#[tauri::command]
-pub async fn qr_stream_open(app: AppHandle, path: String) -> Result<StreamOpened> {
-    blocking(move || {
-        let file = PathBuf::from(&path);
-        let text = fs::read(&file)
-            .map_err(|e| Error::io(&format!("{} 를 열 수 없습니다", file.display()), e))?;
-
-        // 초기 버전이 만든 원시 바이너리 컨테이너도 그대로 받는다 (`armor.rs` 의 관용과 같다).
-        let source = match std::str::from_utf8(&text) {
-            Ok(as_text) if armor::looks_armored(as_text) => {
-                let body = armor::body_of(as_text)?;
-                BASE64_STANDARD
-                    .decode(body.as_bytes())
-                    .map_err(|_| Error::ArmorDamaged)?
-            }
-            _ => text,
-        };
-
-        let capacity = qr::stream_capacity();
-        let block_size = capacity.saturating_sub(qrstream::HEADER_LEN).max(1);
-        let encoder = qrstream::Encoder::new(&source, block_size)?;
-
-        // 프레임 하나를 실제로 그려 화면이 쓸 배율을 알아 온다. 모든 프레임이 같은 크기다.
-        let png_modules = qr::render_frame(&encoder.frame(0))?.png_modules;
-        // LT 부호의 실측 오버헤드는 5~8% 다. 넉넉히 잡아 화면이 시간을 과소평가하지 않게 한다.
-        // **`mobile/www/stream.js` 의 `framesNeeded()` 와 같은 식이다.**
-        let frames_needed = encoder.blocks() + encoder.blocks().div_ceil(12) + 8;
-
-        let opened = StreamOpened {
-            info: encoder.info(),
-            png_modules,
-            frames_needed,
-        };
-        match app.state::<StreamSlot>().0.lock() {
-            Ok(mut slot) => *slot = Some(encoder),
-            Err(poisoned) => *poisoned.into_inner() = Some(encoder),
+/// 컨테이너 파일을 원시 바이트로 읽는다. armor 텍스트면 벗기고, 초기 버전이 만든 원시 바이너리
+/// 컨테이너는 그대로 받는다 (`armor.rs` 의 관용과 같다).
+pub fn container_bytes(path: &Path) -> Result<Vec<u8>> {
+    let raw = fs::read(path)
+        .map_err(|e| Error::io(&format!("{} 를 열 수 없습니다", path.display()), e))?;
+    match std::str::from_utf8(&raw) {
+        Ok(text) if armor::looks_armored(text) => {
+            let body = armor::body_of(text)?;
+            BASE64_STANDARD
+                .decode(body.as_bytes())
+                .map_err(|_| Error::ArmorDamaged)
         }
-        Ok(opened)
+        _ => Ok(raw),
+    }
+}
+
+/// 방금 묶은 컨테이너를 화면 전송용 묶음으로 나눈다.
+///
+/// **경로를 화면에서 받지 않는다** ([`save_container`] 와 같은 원칙). 방금 묶은 결과 말고 다른 파일을
+/// 이 길로 내보낼 수 없다.
+///
+/// armor 텍스트가 아니라 **되돌린 원시 바이트**를 나눈다. Base64 를 한 겹 벗기면 33% 를 덜 보내고,
+/// 폰이 마지막에 다시 armor 로 감싸면 `.txt` 는 똑같이 나온다.
+#[tauri::command]
+pub async fn cimbar_open(app: AppHandle) -> Result<cimbar::CimbarPlan> {
+    blocking(move || {
+        let path = app.state::<PackedSlot>().path()?;
+        let segments = cimbar::Segments::new(container_bytes(&path)?)?;
+        let plan = segments.plan();
+        app.state::<CimbarSlot>().put(Some(segments));
+        Ok(plan)
     })
     .await
 }
 
-/// `seq` 번째 프레임의 그림. 화면이 끝없이 세어 올리며 부른다.
+/// `index`(0부터) 번째 묶음을 봉투째 돌려준다. **바이너리 그대로** 건넌다 — JSON 배열이나 Base64 로
+/// 옮기면 6 MiB 가 몇 배로 부푼다.
 #[tauri::command]
-pub async fn qr_stream_frame(app: AppHandle, seq: u32) -> Result<qr::QrFrame> {
+pub async fn cimbar_segment(app: AppHandle, index: usize) -> Result<tauri::ipc::Response> {
     blocking(move || {
-        let slot = app.state::<StreamSlot>();
+        let slot = app.state::<CimbarSlot>();
         let guard = slot
             .0
             .lock()
-            .map_err(|_| Error::Internal("스트림을 읽을 수 없습니다".to_string()))?;
-        let encoder = guard
+            .map_err(|_| Error::Internal("화면 전송을 읽을 수 없습니다".to_string()))?;
+        let segments = guard
             .as_ref()
-            .ok_or_else(|| Error::Internal("열려 있는 스트림이 없습니다".to_string()))?;
-        qr::render_frame(&encoder.frame(seq))
+            .ok_or_else(|| Error::Internal("열려 있는 화면 전송이 없습니다".to_string()))?;
+        Ok(tauri::ipc::Response::new(segments.segment(index)?))
     })
     .await
 }
 
-/// 스트림을 닫는다. 컨테이너 바이트를 메모리에 붙잡고 있을 이유가 없어지면 곧바로 놓는다.
+/// 화면 전송을 닫는다. 컨테이너 바이트를 메모리에 붙잡고 있을 이유가 없어지면 곧바로 놓는다.
 #[tauri::command]
-pub async fn qr_stream_close(app: AppHandle) -> Result<()> {
-    match app.state::<StreamSlot>().0.lock() {
-        Ok(mut slot) => *slot = None,
-        Err(poisoned) => *poisoned.into_inner() = None,
-    }
+pub async fn cimbar_close(app: AppHandle) -> Result<()> {
+    app.state::<CimbarSlot>().put(None);
     Ok(())
 }
 
@@ -645,19 +562,16 @@ fn pack_guarded(
         (None, None) => unreachable!("staged 는 dest 가 없을 때만 None 이다"),
     };
 
-    // `Reporter` 가 핸들을 가져가므로 QR 나눔을 담아 둘 몫을 따로 챙긴다. `AppHandle` 복제는
+    // `Reporter` 가 핸들을 가져가므로 결과 자리에 담을 몫을 따로 챙긴다. `AppHandle` 복제는
     // 참조 세기만 올린다.
     let handle = app.clone();
     let mut reporter = Reporter::new(app, EVENT_PACK, "packing");
-    let packed = pack_scan_with_qr(scan, passphrase, &dest_path, &mut |t| reporter.on(t));
-    if packed.is_ok() {
+    let outcome = pack_scan(scan, passphrase, &dest_path, &mut |t| reporter.on(t));
+    if outcome.is_ok() {
         reporter.finish();
+        // 앞 결과를 내보내던 화면 전송은 이제 낡았다.
+        handle.state::<CimbarSlot>().put(None);
     }
-    let outcome = packed.map(|(outcome, plan)| {
-        // 나눔을 붙잡아 둬야 `qr_piece` 가 장을 넘길 때마다 다시 계산하지 않는다.
-        handle.state::<QrSlot>().put(plan);
-        outcome
-    });
 
     match outcome {
         Ok(o) => {
@@ -704,8 +618,8 @@ fn temp_container_name(suggested: Option<&str>) -> String {
 /// **경로를 화면에서 받지 않는다.** 원본은 [`PackedSlot`] 이 들고 있는 것 하나뿐이라,
 /// 이 명령으로는 방금 묶은 결과 말고 다른 파일을 복사해 낼 수 없다.
 ///
-/// 옮긴 뒤에도 임시 파일은 그대로 둔다. QR 스트림([`qr_stream_open`])이 그 경로를 읽고 있고,
-/// 어차피 다음 묶기에서 [`PackedSlot::put`] 이 지운다.
+/// 옮긴 뒤에도 임시 파일은 그대로 둔다. 화면 전송([`cimbar_open`])이 그 경로를 읽고, 어차피 다음
+/// 묶기에서 [`PackedSlot::put`] 이 지운다.
 #[tauri::command]
 pub async fn save_container(app: AppHandle, dest: String) -> Result<u64> {
     blocking(move || {
@@ -737,38 +651,24 @@ pub fn pack_to_file(
     dest_path: &Path,
     on: &mut dyn FnMut(Tick),
 ) -> Result<PackOutcome> {
-    pack_to_file_with_qr(roots, passphrase, dest_path, on).map(|(outcome, _)| outcome)
-}
-
-/// [`pack_to_file`] 과 같되 QR 나눔도 함께 돌려준다.
-///
-/// 나눔은 [`PackOutcome`] 에 담지 않는다. 그 구조체는 IPC 로 건너가는 것이고 나눔은 조각
-/// 텍스트를 통째로 들고 있어서, 실어 보내면 응답이 수백 KiB 가 된다. 명령 래퍼만 이걸 받아
-/// [`QrSlot`] 에 넣어 두고, 뷰어는 [`qr_piece`] 로 한 장씩 가져간다.
-pub fn pack_to_file_with_qr(
-    roots: &[PathBuf],
-    passphrase: &str,
-    dest_path: &Path,
-    on: &mut dyn FnMut(Tick),
-) -> Result<(PackOutcome, Option<qr::QrPlan>)> {
     // 호출자(명령 래퍼)도 검사하지만, 이 함수 자체의 불변식이므로 여기서도 지킨다.
     // 빈 키로 묶인 컨테이너는 아무나 열 수 있으니 조용히 통과시키면 안 된다.
     if passphrase.is_empty() {
         return Err(Error::EmptyKey);
     }
-    pack_scan_with_qr(archive::scan(roots)?, passphrase, dest_path, on)
+    pack_scan(archive::scan(roots)?, passphrase, dest_path, on)
 }
 
-/// [`pack_to_file_with_qr`] 과 같되 이미 훑어 둔 [`archive::Scan`] 에서 시작한다.
+/// [`pack_to_file`] 과 같되 이미 훑어 둔 [`archive::Scan`] 에서 시작한다.
 ///
 /// 원본이 디스크가 아니라 **메모리**일 수 있어서 갈라졌다 — 텍스트 입력 모드는 사람이 창에 친
 /// 글을 임시 파일 없이 그대로 묶는다 ([`archive::scan_text`]).
-pub fn pack_scan_with_qr(
+pub fn pack_scan(
     scan: archive::Scan,
     passphrase: &str,
     dest_path: &Path,
     on: &mut dyn FnMut(Tick),
-) -> Result<(PackOutcome, Option<qr::QrPlan>)> {
+) -> Result<PackOutcome> {
     if passphrase.is_empty() {
         return Err(Error::EmptyKey);
     }
@@ -825,38 +725,28 @@ pub fn pack_scan_with_qr(
         (None, true)
     };
 
-    // QR 은 덧붙이는 정보다. 만들다 실패해도 묶기 자체는 이미 성공했으므로 조용히 비워 둔다 —
+    // QR 한 장은 덧붙이는 정보다. 만들다 실패해도 묶기 자체는 이미 성공했으므로 조용히 비워 둔다 —
     // 그림 하나 때문에 성공한 결과를 에러로 되돌리면 안 된다.
     //
-    // 이미 메모리에 있는 preview 를 그대로 쓴다. QR_SOURCE_LIMIT 가 TEXT_PREVIEW_LIMIT 보다
+    // 이미 메모리에 있는 preview 를 그대로 쓴다. qr::SOURCE_LIMIT 가 TEXT_PREVIEW_LIMIT 보다
     // 한참 작으므로 QR 대상이면 텍스트는 항상 손에 있고, 파일을 다시 읽을 일이 없다.
-    let qr = match preview.as_deref() {
-        Some(text) if container_bytes <= QR_SOURCE_LIMIT => qr::plan(text).unwrap_or(None),
+    let qr_single = match preview.as_deref() {
+        Some(text) if container_bytes <= qr::SOURCE_LIMIT => qr::single(text).unwrap_or(None),
         _ => None,
     };
-    // 첫 장은 함께 실어 보낸다. 결과가 뜨자마자 보여 줄 수 있어 왕복 한 번을 아낀다.
-    let qr_first = qr.as_ref().and_then(|plan| plan.image(1).ok());
-    let qr_plan = qr.as_ref().map(qr::QrPlan::info);
 
-    Ok((
-        PackOutcome {
-            dest: dest_path.to_string_lossy().to_string(),
-            container_bytes,
-            original_bytes: report.total_bytes,
-            file_count: report.file_count,
-            dir_count: report.dir_count,
-            changed: report.changed,
-            skipped: report.skipped,
-            preview,
-            preview_omitted,
-            qr_omitted: qr_plan.is_none(),
-            qr_plan,
-            qr_first,
-            qr_limit_bytes: qr::MAX_SYMBOL_BYTES,
-            qr_limit_pieces: qr::MAX_PIECES,
-        },
-        qr,
-    ))
+    Ok(PackOutcome {
+        dest: dest_path.to_string_lossy().to_string(),
+        container_bytes,
+        original_bytes: report.total_bytes,
+        file_count: report.file_count,
+        dir_count: report.dir_count,
+        changed: report.changed,
+        skipped: report.skipped,
+        preview,
+        preview_omitted,
+        qr_single,
+    })
 }
 
 // ---------------------------------------------------------------- 텍스트 다루기
