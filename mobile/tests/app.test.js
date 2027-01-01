@@ -143,7 +143,7 @@ async function boot(options = {}) {
         opts,
         closed: false,
         forgotten: [],
-        stats: { frames: 0, decoded: 0, found: 0, fresh: 0, stale: 0, current: null, inFlight: 0, partials: [] },
+        stats: { frames: 0, scanned: 0, read: 0, staleEncodeId: null, decoded: 0, found: 0, fresh: 0, stale: 0, current: null, inFlight: 0, partials: [] },
       };
       const ready = options.decoderError ? Promise.reject(new Error(options.decoderError)) : Promise.resolve();
       fake.decoder = {
@@ -203,7 +203,10 @@ async function boot(options = {}) {
           return { activityType: options.activityType ?? "" };
         },
       },
-      Haptics: { impact: async () => log.push(["buzz"]), notification: async () => log.push(["buzz"]) },
+      Haptics: {
+        impact: async () => log.push(["buzz"]),
+        notification: async ({ type }) => log.push(["buzz", type]),
+      },
       KeepAwake: {
         keepAwake: async () => log.push(["awake"]),
         allowSleep: async () => log.push(["sleep"]),
@@ -387,7 +390,10 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
     assert.equal(app.el("scan-progress").textContent, "1 / 4");
     // PC 의 '남은 묶음만 보내기' 칸이 이 표기를 그대로 받는다 (`src/main.js` 의 parsePageList).
     assert.equal(app.el("scan-total").textContent, "남은 묶음 1~2, 4");
-    assert.equal(app.el("scan-status").textContent, "3번 묶음을 받았습니다 — 그대로 비추고 계세요");
+    // PC 는 폰이 다 받았는지 모른다. 사람이 넘겨야 하므로 완료 진동과 함께 무엇을 누를지 말한다.
+    assert.equal(app.el("scan-status").textContent, "3번 묶음 완료 — PC 에서 '다음 묶음'(→)을 눌러 주세요");
+    assert.equal(app.el("scan-status").dataset.tone, "done");
+    assert.deepEqual(app.log.filter(([name]) => name === "buzz"), [["buzz", "SUCCESS"]]);
 
     const chips = [...app.el("scan-list").children];
     assert.equal(app.el("scan-list").hidden, false);
@@ -396,12 +402,47 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
 
     await app.receive(SEGMENTS[0]);
     await app.receive(SEGMENTS[3]);
+    // 바로 다음(1번)은 이미 받았다 — 그냥 '다음' 을 누르면 헛돈다. 번호로 말한다.
+    assert.equal(app.el("scan-status").textContent, "4번 묶음 완료 — PC 에서 2번 묶음으로 넘겨 주세요");
     assert.equal(app.el("scan-total").textContent, "남은 묶음 2");
     assert.equal(app.state(), "scanning");
 
     await app.receive(SEGMENTS[1]);
     await app.until(() => app.state() === "complete");
     assert.equal(app.el("result-summary").textContent, "모두 받았습니다 — 1000 B (묶음 4개)");
+  });
+
+  it("다음 묶음이 비치기 시작하면 '넘겨 주세요' 를 지운다", async () => {
+    const app = await boot();
+    const part = (i, progress) => ({ id: 50 + i, encodeId: SEGMENTS[i].encodeId, size: 396, progress });
+    await app.progress({ current: 50, partials: [part(0, 0.9)] });
+    await app.receive(SEGMENTS[0], 50);
+    await app.progress({ current: 50, partials: [] });
+    assert.match(app.el("scan-status").textContent, /^1번 묶음 완료/);
+    assert.equal(app.el("scan-bar-label").textContent, "다음 묶음을 기다리는 중…");
+
+    await app.progress({ current: 51, partials: [part(1, 0.01)] });
+    assert.equal(app.el("scan-status").textContent, "");
+    assert.match(app.el("scan-bar-label").textContent, /^2번 묶음 받는 중 1%/);
+  });
+
+  it("덜 받은 채 다른 묶음으로 넘어가면 받아 둔 것이 남아 있다고 말한다", async () => {
+    const app = await boot();
+    const part = (i, progress) => ({ id: 50 + i, encodeId: SEGMENTS[i].encodeId, size: 396, progress });
+    // 첫 묶음도 다 못 받아 번호를 모른다.
+    await app.progress({ current: 50, partials: [part(0, 0.4)] });
+    await app.progress({ current: 51, partials: [part(0, 0.4), part(1, 0.02)] });
+    assert.match(app.el("scan-status").textContent, /^앞 묶음은 40% 까지 받아 두었습니다/);
+
+    await app.receive(SEGMENTS[1], 51);
+    await app.progress({ current: 52, partials: [part(0, 0.4), part(2, 0.83)] });
+    await app.progress({ current: 53, partials: [part(0, 0.4), part(2, 0.83), part(3, 0.01)] });
+    assert.match(app.el("scan-status").textContent, /^3번 묶음은 83% 까지 받아 두었습니다/);
+    // 칩에도 남는다.
+    const chips = [...app.el("scan-list").children];
+    assert.equal(chips[2].style.getPropertyValue("--part"), "83%");
+    assert.equal(chips[2].getAttribute("aria-label"), "3번 묶음 83% 받아 둠");
+    assert.equal(chips[1].getAttribute("aria-label"), "2번 묶음 받음");
   });
 
   it("같은 묶음이 다시 와도 화면이 흔들리지 않는다", async () => {
@@ -519,7 +560,34 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
     } finally {
       clearInterval(bump);
     }
-    assert.equal(app.el("scan-bar-note").hidden, false);
+  });
+
+  it("얼마나 잘 읽히는지 네모와 글로 알려 준다", async () => {
+    // 조금만 고쳐 대도 몇 배 빨라진다. 지금 자세가 좋은지 모르면 남은 시간만 보고 기다리게 된다.
+    const app = await boot();
+    const reticle = () => app.el("reticle").dataset.aim;
+    await app.progress({
+      current: 1,
+      partials: [{ id: 1, encodeId: SEGMENTS[0].encodeId, size: 396, progress: 0.1 }],
+    });
+    let chunks = 12;
+    const bump = setInterval(() => {
+      const { stats } = app.decoder();
+      stats.scanned += 1;
+      stats.found += 1;
+      stats.read += chunks;
+      stats.fresh += 1;
+    }, 50);
+    try {
+      await app.until(() => reticle() === "good", 3000);
+      assert.match(app.el("scan-bar-note").textContent, /^잘 읽히고 있습니다/);
+      chunks = 1;
+      await app.until(() => reticle() === "weak", 6000);
+      assert.match(app.el("scan-bar-note").textContent, /^드문드문 읽힙니다/);
+    } finally {
+      clearInterval(bump);
+    }
+    await app.until(() => reticle() === "none", 6000);
   });
 
   it("진행이 서면 왜 서 있는지 가려서 말한다", async () => {
@@ -540,17 +608,18 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
       clearInterval(bump);
     }
 
-    // 읽히는데 이미 받은 묶음이다 — PC 에서 넘겨야 한다. 남은 번호를 함께 준다.
+    // 읽히는데 이미 받은 묶음이다 — PC 에서 무엇을 눌러야 하는지 말한다.
     bump = setInterval(() => {
       app.decoder().stats.found += 1;
       app.decoder().stats.stale += 12;
+      app.decoder().stats.staleEncodeId = SEGMENTS[0].encodeId;
     }, 200);
     try {
       await app.until(() => /이미 받은 묶음이 비치고 있습니다/.test(app.el("scan-bar-note").textContent), 3000);
     } finally {
       clearInterval(bump);
     }
-    assert.match(app.el("scan-bar-note").textContent, /\(남은 묶음 2~4\)$/);
+    assert.match(app.el("scan-bar-note").textContent, /PC 에서 '다음 묶음'\(→\)을 눌러 주세요$/);
   });
 
   // ------------------------------------------------------------ 멈추기·이어 가기

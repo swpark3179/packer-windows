@@ -18,6 +18,7 @@ import {
   SLOTS,
   TAKEOVER_CHUNKS,
   blocksNeeded,
+  createChunkStore,
   createSlotGuard,
   parseChunkHeader,
   splitById,
@@ -115,19 +116,43 @@ describe("cimbar-meta — 슬롯 가드", () => {
     assert.equal(guard.admit(h), "send");
   });
 
+});
+
+describe("cimbar-meta — 청크 보관함", () => {
+  const put = (store, encodeId, size, blockId) => {
+    const c = chunk(encodeId, size, blockId);
+    store.add(parseChunkHeader(c), c);
+  };
+
   it("진행률은 서로 다른 블록 수 / 필요한 블록 수", () => {
-    const guard = createSlotGuard();
+    const store = createChunkStore();
     const size = 619 * 4;
-    for (const blockId of [0, 1, 1, 2]) {
-      const h = header(7, size, blockId);
-      guard.admit(h);
-      guard.note(h);
-    }
-    assert.equal(guard.progress(header(7, size).id), 3 / 4);
-    assert.deepEqual(
-      guard.partials().map((p) => [p.encodeId, p.progress]),
-      [[7, 3 / 4]],
-    );
+    for (const blockId of [0, 1, 1, 2]) put(store, 7, size, blockId);
+    assert.deepEqual(store.partials().map((p) => [p.encodeId, p.progress]), [[7, 3 / 4]]);
+    assert.deepEqual(store.chunks(idOf(7, size)).map((c) => parseChunkHeader(c).blockId), [0, 1, 2]);
+    assert.equal(store.bytes(), 3 * CHUNK_BYTES);
+
+    store.drop(idOf(7, size));
+    assert.equal(store.bytes(), 0);
+    assert.deepEqual(store.partials(), []);
+  });
+
+  it("넣은 뒤 원래 버퍼가 바뀌어도 그대로다", () => {
+    const store = createChunkStore();
+    const c = chunk(1, 5000, 3);
+    store.add(parseChunkHeader(c), c);
+    c.fill(0);
+    assert.equal(parseChunkHeader(store.chunks(idOf(1, 5000))[0]).blockId, 3);
+  });
+
+  it("상한을 넘으면 가장 오래 손대지 않은 파일부터 버린다", () => {
+    const store = createChunkStore({ maxBytes: 3 * CHUNK_BYTES });
+    put(store, 1, 5000, 0);
+    put(store, 2, 5000, 0);
+    put(store, 1, 5000, 1);
+    put(store, 3, 5000, 0);
+    assert.deepEqual(store.partials().map((p) => p.encodeId), [1, 3]);
+    assert.equal(store.bytes(), 3 * CHUNK_BYTES);
   });
 });
 
@@ -242,6 +267,7 @@ describe("cimbar-recv — 디코더", () => {
     await tick();
     const stats = decoder.stats();
     assert.equal(stats.stale, 2);
+    assert.equal(stats.staleEncodeId, 9);
     assert.equal(stats.fresh, 2);
     assert.equal(stats.decoded, 1);
     assert.equal(stats.found, 3);
@@ -283,9 +309,55 @@ describe("cimbar-recv — 디코더", () => {
     assert.equal(events[0][1].encodeId, 11);
     assert.equal(fakes.sinks.length, 2);
     assert.ok(fakes.sinks[0].terminated, "앞 조립기는 내렸다");
-    // 새 조립기는 칸을 빼앗은 묶음의 청크를 받았다.
-    assert.equal(decoder.stats().partials.length, 1);
-    assert.equal(decoder.stats().partials[0].encodeId, 11);
+    // 새 조립기는 칸을 빼앗은 묶음의 청크만 받았다 — 두 묶음이 한 칸에 섞이면 안 된다.
+    assert.deepEqual([...splitById(fakes.sinks[1].posted[0].chunks).keys()], [idOf(11, size)]);
+    // 앞 묶음의 진행은 잃지 않았다.
+    assert.deepEqual(
+      decoder.stats().partials.map((p) => [p.encodeId, p.progress]),
+      [[3, 2 / 50], [11, TAKEOVER_CHUNKS / 50]],
+    );
+    decoder.close();
+  });
+
+  it("조립기를 비운 뒤 앞 묶음으로 돌아오면 받아 둔 것부터 되먹여 마저 받는다", async () => {
+    const size = 619 * 30;
+    const fakes = fakeWorkers(new Map([[idOf(3, size), new Uint8Array([3])]]));
+    const got = [];
+    const decoder = createCimbarDecoder({ ...fakes, scanWorkers: 2, onFile: (f) => got.push(f) });
+    await decoder.ready;
+    const run = (encodeId, from, to) =>
+      frame(...Array.from({ length: to - from }, (_, i) => chunk(encodeId, size, from + i)));
+
+    decoder.push(run(3, 0, 25));
+    await tick();
+    decoder.push(run(11, 0, 5)); // 칸이 같다 — 조립기를 비운다
+    await tick();
+    await tick();
+    assert.equal(got.length, 0);
+
+    // 남은 다섯 블록만 더 받으면 끝나야 한다. 되먹이지 않으면 새 조립기는 5/30 뿐이다.
+    decoder.push(run(3, 25, 30));
+    await tick();
+    await tick();
+    await tick();
+    assert.deepEqual(got.map((f) => f.id), [idOf(3, size)]);
+    assert.deepEqual(
+      decoder.stats().partials.map((p) => p.encodeId),
+      [11],
+      "다 받은 것은 보관함에서 치우고, 그사이의 묶음은 남긴다",
+    );
+    decoder.close();
+  });
+
+  it("얼마나 잘 읽히는지 셀 수 있게 스캔한 프레임과 건진 청크를 센다", async () => {
+    const fakes = fakeWorkers();
+    const decoder = createCimbarDecoder({ ...fakes, scanWorkers: 2, onFile: () => {} });
+    await decoder.ready;
+    decoder.push({ pixels: new Uint8Array(0), format: "RGBA", width: 1, height: 1 });
+    decoder.push(frame(chunk(1, 9000, 0), chunk(1, 9000, 1)));
+    await tick();
+    assert.equal(decoder.stats().scanned, 2);
+    assert.equal(decoder.stats().read, 2);
     decoder.close();
   });
 

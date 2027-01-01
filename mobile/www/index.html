@@ -28,7 +28,7 @@
           <ol class="steps">
             <li>PC 에서 '보내기 시작' 을 누릅니다. 전체 화면으로 키우면 더 빨리 읽힙니다.</li>
             <li>아래 버튼을 누르고 코드가 네모 안에 꽉 차게 비춥니다.</li>
-            <li>묶음이 여럿이면 PC 가 알아서 넘깁니다. 순서는 상관없습니다.</li>
+            <li>묶음이 여럿이면 하나를 다 받을 때마다 진동으로 알립니다. 그때 PC 에서 다음 묶음으로 넘깁니다.</li>
           </ol>
           <p class="note" data-pk="perm-note"></p>
           <p class="error" data-pk="scan-error" hidden></p>
@@ -53,19 +53,24 @@
           <span class="hint" data-pk="scan-total"></span>
         </header>
 
-        <!-- 묶음마다 하나. 묶음이 여럿이고 칩이 화면에 들어갈 때만 나온다 (app.js 의 CHIP_LIMIT). -->
-        <ul class="chips" data-pk="scan-list" aria-label="묶음" hidden></ul>
-
         <!-- 지금 받고 있는 묶음의 진행. 아래 줄은 남은 시간, 혹은 왜 진행이 없는지를 말한다. -->
         <div class="progress scan-bar" data-pk="scan-bar">
           <div class="progress-track">
             <div class="progress-fill" data-pk="scan-bar-fill"></div>
           </div>
           <p class="progress-label tnum" data-pk="scan-bar-label"></p>
-          <p class="progress-note tnum" data-pk="scan-bar-note" hidden></p>
+          <p class="progress-note tnum" data-pk="scan-bar-note"></p>
         </div>
 
-        <div class="reticle-zone" aria-hidden="true"><div class="reticle"></div></div>
+        <!--
+          코드를 맞출 자리. 화면 크기로만 정해지고 위아래 판과 무관하게 한가운데 선다 — 안내가 바뀔
+          때마다 움직이면 따라 맞추느라 초점이 흔들린다. data-aim 은 지금 얼마나 잘 읽히는지다.
+        -->
+        <div class="reticle-zone" aria-hidden="true"><div class="reticle" data-pk="reticle"></div></div>
+        <div class="scan-gap"></div>
+
+        <!-- 묶음마다 하나. 묶음이 여럿이고 칩이 화면에 들어갈 때만 나온다 (app.js 의 CHIP_LIMIT). -->
+        <ul class="chips" data-pk="scan-list" aria-label="묶음" hidden></ul>
 
         <p class="status" data-pk="scan-status" aria-live="polite"></p>
 

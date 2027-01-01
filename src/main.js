@@ -652,11 +652,14 @@ function clearPackOutput() {
 const CIMBAR_FPS_CHOICES = [10, 15, 20];
 const CIMBAR_FPS_DEFAULT = 15;
 
-/// 자동 넘김의 여유. 묶음마다 '다 받는 데 필요한 프레임 수' 의 이만큼 배를 보여 주고 넘어간다.
+/// 자동 넘김(고르는 기능)의 여유. 묶음마다 '다 받는 데 필요한 프레임 수' 의 이만큼 배를 보여 주고
+/// 넘어간다.
 ///
-/// 1 이면 폰이 프레임을 하나도 놓치지 않아야 첫 방문에 끝난다. 실제로는 초점·노출·손 떨림으로
-/// 놓치므로 여유를 두고, 그래도 못 받은 묶음은 다음 바퀴에 이어서 받는다 (아래 `cimbarResume`).
-const CIMBAR_DWELL_FACTOR = 1.5;
+/// PC 는 폰이 어디까지 받았는지 모른다. 그래서 기본은 사람이 넘기는 것이고, 자동은 어림일 뿐이다.
+/// 폰이 초당 7장만 풀어도 15 fps 에서 15 / 7 ≈ 2.1배가 들고, 거기에 초점·손 떨림으로 놓치는 몫을
+/// 더했다 (예전의 1.5배로는 폰이 다 받기 전에 넘어갔다). 그래도 못 받은 묶음은 다음 바퀴에 이어서
+/// 받는다 (아래 `cimbarResume`).
+const CIMBAR_DWELL_FACTOR = 3;
 
 /// 단일 QR 그림판의 기준 폭(px). 모듈 수의 정수 배로 이 안에 들어가게 키운다.
 const QR_STAGE_PX = 560;
@@ -683,9 +686,9 @@ function cimbarFps() {
   return CIMBAR_FPS_CHOICES.includes(value) ? value : CIMBAR_FPS_DEFAULT;
 }
 
-/// 자동 넘김이 켜져 있는지. 체크박스가 없으면(부분 이식) 켜져 있는 것으로 본다.
+/// 자동 넘김이 켜져 있는지. 기본은 꺼짐 — 폰이 다 받았다고 알리면 사람이 넘긴다.
 function cimbarAuto() {
-  return el("pack-cimbar-auto")?.checked !== false;
+  return el("pack-cimbar-auto")?.checked === true;
 }
 
 /// 이 묶음을 한 번 찾아갈 때 보여 줄 프레임 수.
@@ -877,6 +880,9 @@ async function startCimbar() {
   el("pack-cimbar-stage")?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
   const order = cimbarOrder(c);
   const index = order.includes(c.index) ? c.index : order[0];
+  // 이제 누를 것은 '다음 묶음' 이다. 초점을 옮겨 두면 폰을 든 채 스페이스나 엔터만 쳐도 넘어간다 —
+  // 그대로 두면 스페이스가 '멈추기' 를 누른다.
+  if (order.length > 1 && !cimbarAuto()) el("pack-cimbar-next")?.focus({ preventScroll: true });
   if (c.loaded === index && !c.loading) {
     c.sender.play(cimbarFps());
     renderCimbar();
@@ -973,6 +979,22 @@ async function stepCimbar(delta) {
     c.index = next;
     renderCimbar();
   }
+}
+
+/**
+ * 흘려 보내는 동안 ← → 로 묶음을 넘긴다. 폰을 들고 있는 손으로는 마우스를 겨냥하기 어렵다.
+ *
+ * 글자를 치거나 목록을 고르는 중이면 그쪽의 화살표다. 길게 눌러 반복되는 것은 버린다 — 묶음 여러
+ * 개를 지나쳐 버린다.
+ */
+function onCimbarKey(event) {
+  const delta = event.key === "ArrowRight" ? 1 : event.key === "ArrowLeft" ? -1 : 0;
+  if (delta === 0 || event.repeat || event.ctrlKey || event.altKey || event.metaKey || event.shiftKey) return;
+  const c = state.cimbar;
+  if (!c?.playing || cimbarOrder(c).length <= 1) return;
+  if (event.target?.matches?.("input:not([type=checkbox]), select, textarea")) return;
+  event.preventDefault();
+  void stepCimbar(delta);
 }
 
 // ------------------------------------------------------------ 남은 묶음만 보내기
@@ -1128,7 +1150,7 @@ function renderQrSingle() {
   );
 }
 
-/// 결과마다 한 번 정하는 안내. 묶음을 넘길 때는 건드리지 않는다 — 읽는 도중에 문장이 바뀌면
+/// 결과와 넘기는 방식으로만 정하는 안내. 묶음을 넘길 때는 건드리지 않는다 — 읽는 도중에 문장이 바뀌면
 /// 읽던 자리를 잃는다.
 function cimbarNote(c) {
   if (!c) return "";
@@ -1143,9 +1165,18 @@ function cimbarNote(c) {
       `코드가 휴대폰 화면 가득 들어오게 맞추고, 다 받았다고 알려 줄 때까지 그대로 두면 됩니다.`
     );
   }
+  const head = `${size} · 한 번에 보내기에는 커서 ${count}개 묶음으로 나눠 보냅니다.\n`;
+  if (!cimbarAuto()) {
+    return (
+      head +
+      `휴대폰이 진동하며 '묶음 완료' 를 띄우면 '다음 묶음' 을 누르세요 (→ 키나 스페이스도 됩니다). ` +
+      `그때까지는 같은 묶음을 계속 보여 줍니다. 순서는 상관없고, 휴대폰에 남은 묶음 번호가 뜨면 아래 ` +
+      `칸에 그대로 넣어 그 묶음만 보낼 수 있습니다.`
+    );
+  }
   const per = formatDuration(cimbarDwell(plan.segments[0]) / cimbarFps());
   return (
-    `${size} · 한 번에 보내기에는 커서 ${count}개 묶음으로 나눠 보냅니다.\n` +
+    head +
     `묶음마다 약 ${per}씩 보여 주고 스스로 넘어갑니다. 순서는 상관없고, 휴대폰은 다 받은 ` +
     `묶음을 건너뜁니다. 휴대폰에 남은 묶음 번호가 뜨면 아래 칸에 그대로 넣어 그 묶음만 보낼 수 있습니다.`
   );
@@ -1158,6 +1189,10 @@ function cimbarEta(c) {
   const segments = c.plan.segments;
   if (segments.length <= 1) {
     return `빠르면 약 ${formatDuration((Number(segments[0]?.frames_needed) || 1) / fps)}`;
+  }
+  if (!cimbarAuto()) {
+    const least = cimbarOrder(c).reduce((n, i) => n + (Number(segments[i].frames_needed) || 1), 0);
+    return `모두 빠르면 약 ${formatDuration(least / fps)}`;
   }
   const frames = cimbarOrder(c).reduce((n, i) => n + cimbarDwell(segments[i]), 0);
   return `한 바퀴 약 ${formatDuration(frames / fps)}`;
@@ -1180,6 +1215,8 @@ function renderCimbarProgress() {
         const dwell = cimbarDwell(c.plan.segments[c.index]);
         const left = Math.max(0, dwell - c.visit) / cimbarFps();
         text = `${which}보내는 중 · 다음 묶음까지 ${formatDuration(left)}`;
+      } else if (cimbarOrder(c).length > 1) {
+        text = `${which}보내는 중 · 휴대폰이 다 받았다고 알리면 '다음 묶음'(→)을 누르세요`;
       } else {
         text = `${which}보내는 중 · ${c.pos[c.index].toLocaleString("ko-KR")}번째 프레임`;
       }
@@ -1522,6 +1559,7 @@ function wireEvents() {
     event.preventDefault();
     void setCimbarFullscreen(false);
   });
+  document.addEventListener("keydown", onCimbarKey);
   el("pack-cimbar-only-go")?.addEventListener("click", applyCimbarOnly);
   el("pack-cimbar-only-clear")?.addEventListener("click", clearCimbarOnly);
   // 번호를 치고 엔터를 누르는 것이 가장 자연스럽다. 폼이 아니라서 직접 받는다.
