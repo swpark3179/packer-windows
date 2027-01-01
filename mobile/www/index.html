@@ -72,11 +72,21 @@
         <!-- 묶음마다 하나. 묶음이 여럿이고 칩이 화면에 들어갈 때만 나온다 (app.js 의 CHIP_LIMIT). -->
         <ul class="chips" data-pk="scan-list" aria-label="묶음" hidden></ul>
 
+        <!-- '자세히' — 카메라·해독·인식률. 느릴 때 어디가 막혔는지 본다. 묶음 칩의 자리를 빌려 쓴다. -->
+        <p class="diag tnum" data-pk="scan-diag" id="pk-scan-diag" hidden></p>
+
         <p class="status" data-pk="scan-status" aria-live="polite"></p>
 
         <footer class="scan-foot">
           <!-- 다른 결과의 묶음이 들어왔을 때만 나온다. 받던 것을 버리고 그쪽을 받는다. -->
           <button type="button" class="btn btn-quiet" data-pk="scan-restart" hidden>그 결과로 새로 받기</button>
+          <button
+            type="button"
+            class="btn btn-quiet"
+            data-pk="scan-diag-toggle"
+            aria-controls="pk-scan-diag"
+            aria-expanded="false"
+          >자세히</button>
           <button type="button" class="btn btn-quiet" data-pk="scan-stop">중단</button>
         </footer>
       </section>

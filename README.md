@@ -163,7 +163,8 @@ LT 스트림(최대 16 MiB). 갈래마다 PC 화면, 폰 수집기, 형식 계�
 크기에 따라 다른 화면과 다른 안내를 만났다. 큰 쪽은 느렸다 — 16 MiB 스트림이 1장·350ms 로 한
 시간이 넘었다.
 
-cimbar 는 같은 일을 15 fps 로 초당 100 KB 남짓에 한다. 그래서 크기와 상관없이 **하나로** 보내고,
+cimbar 는 같은 일을 15 fps 로, 프레임을 하나도 놓치지 않으면 초당 100 KB 남짓에 한다(실제로는
+[코드의 크기](#코드의-크기--속도는-여기서-갈린다)와 카메라에 달렸다). 그래서 크기와 상관없이 **하나로** 보내고,
 상한도 128 MiB 로 올렸다. 폰 쪽은 네이티브 ML Kit 대신 같은 libcimbar 의 WASM 웹 디코더가 푼다.
 
 #### 묶음 봉투 `PKC1` — PC 와 폰의 계약
@@ -228,19 +229,41 @@ Rust 가 붙잡고 있는 방금 묶은 결과만 보낼 수 있다.
   더한 값이다. 예전에는 1.5배가 기본이라 느린 폰은 다 받기 전에 다음 묶음의 0% 로 넘어갔다.
 - **다시 찾아간 묶음은 지난 자리부터 잇는다.** 같은 프레임을 다시 보이면 폰이 이미 가진 블록이라
   아무 쓸모가 없다. 묶음마다 어디까지 보냈는지 기억해 두고(`cimbarResume`), 돌아오면 그만큼
-  건너뛴다. 인코더는 필요한 블록의 두 배를 낸 뒤 처음으로 돌아가므로 그 주기(`cimbarWrap`)로 접는다.
+  건너뛴다. 인코더는 필요한 블록의 **8배**를 낸 뒤 처음으로 돌아가므로(실제 WASM 으로 쟀다) 그
+  주기(`cimbarWrap`)로 접되, 건너뛰는 데 프레임당 3~5ms 가 들어 2,000프레임을 넘기지 않는다.
   탭을 떠나도 기억은 남고, 결과가 바뀌면 버린다.
 - **남은 묶음만 보낼 수 있다.** 폰은 아직 못 받은 묶음을 `남은 묶음 2, 5~7` 처럼 적는다.
   **그 글자를 그대로 PC 칸에 옮겨 치면** 그 묶음만 돈다 — 쉼표와 `~` 표기를 양쪽이 같이 쓴다
   (`-` 도 받는다). PC 의 파서는 `src/main.js` 의 `parsePageList`, 폰의 표기는 `segments.js` 의
   `summarizeIndices` 다. 범위 밖 번호는 건너뛰었다고 말해 준다.
-- **전체 화면**(`setFullscreen`, Esc 로 끝)은 코드만 남기고 키운다. 코드가 클수록 폰 카메라가
-  칸 하나를 더 많은 픽셀로 봐서 멀리서도, 흔들려도 읽힌다.
+- **코드가 작으면 저절로 전체 화면이 된다**(`setFullscreen`, Esc 로 끝). '보내기 시작' 때 창 안의
+  코드가 물리 픽셀로 900px 이 안 되면 그렇다. 사람이 Esc 로 나오면 그 전송 동안은 다시 키우지 않고
+  느리다고만 적는다(`pack-cimbar-small`). 가로 화면에서는 조작부를 **옆에** 세운다 — 위아래로 쌓으면
+  1080p 모니터에 원본 크기가 들어가지 않는다.
 - **깜빡인다고 적는다.** 코드는 초당 여러 번 바뀌는 고대비 그림이라 빛에 민감한 사람에게는 화면을
   직접 보지 말라고 안내한다. 예전 QR 처럼 초당 3회 아래로 늦추는 길은 택하지 않았다 — 그 속도로는
   6 MiB 묶음 하나에 5분이 걸린다.
 - **탭을 떠나거나 창이 가려지면 멈춘다.** 보이지 않는 화면을 그리는 것은 CPU 만 쓴다. 멈출 때는
   워커를 살려 두어 다시 누르면 곧바로 잇고, 탭을 떠날 때 워커를 내린다.
+
+#### 코드의 크기 — 속도는 여기서 갈린다
+
+cimbar 코드는 1040×1040 그림이고 칸 하나가 9픽셀이다. 줄여 그리면 칸의 무늬가 뭉개져 프레임의
+대부분이 버려진다. 실제 디코더에 흐림과 잡음을 얹은 그림을 넣어, 조각을 몇 퍼센트 건지는지 쟀다:
+
+| 모니터의 코드 (물리 px) | 카메라 | 선명 | 조금 흐림 | 많이 흐림 |
+| --- | --- | --- | --- | --- |
+| 520 (창 안, 배율 100%) | 1080p | 68% | 25% | 0% |
+| 906 | 1080p | 100% | 25% | 0% |
+| **1040 (원본)** | 1080p | 100% | 26% | 0% |
+| **1040** | 1440p | 100% | 67% | 4% |
+| **1040** | 4K | 100% | 85% | 0% |
+
+그래서 PC 는 코드를 물리 픽셀로 원본의 **정수배**에 맞추고(`cimbarCodeSize`), 폰은 4K 를 청한다. 둘 중
+하나만 해서는 조금 흐릴 때의 몫이 오르지 않는다. 정수배가 아닌 확대는 손해다 — 4K 로 조금 흐리게
+찍으면 원본 크기가 82~89% 일 때 1.25~1.5배는 54~71% 다. 고해상도 노트북처럼 원본 크기가 손바닥만
+해지는 곳에서만 자리를 다 쓴다. 합성한 그림이라 절대값은 실기기와 다르다. 실제로 어디가 막혔는지는
+폰의 '자세히' 가 보여 준다.
 
 CSP 에는 `script-src 'wasm-unsafe-eval'` 과 `worker-src 'self'` 가 들어 있다. 앞의 것은 WASM 을
 컴파일하는 데만 필요하다 — libcimbar 의 글루 JS 는 `eval` 이나 `new Function` 을 쓰지 않으므로
@@ -288,11 +311,13 @@ node scripts/cimbar-e2e.mjs --quick   # 작은 것만
 
 미리 깔린 Playwright Chromium 으로 `src/` 와 `mobile/www/` 를 Tauri 와 같은 CSP 로 띄우고, PC 송신
 워커가 그린 프레임을 폰 수신 파이프라인(스캔 워커 → 조립 워커)에 넣는다. 묶음 왕복의 바이트 일치,
-묶음당 필요 프레임 수, 축소한 프레임, 프레임 손실, 묶음 전환과 슬롯 가드(돌아온 묶음이 이어지는지),
+묶음당 필요 프레임 수, 프레임 손실, 묶음 전환과 슬롯 가드(돌아온 묶음이 이어지는지),
 순서를 뒤섞은 PKC1 묶음의 재조립을 본다. 마지막 시나리오는 **폰 앱의 실제 화면**을 띄우고 카메라
 자리에 PC 화면을 비추는 가짜 카메라를 꽂아, 결과 화면에서 저장한 텍스트가 armor 와 같은지까지
 본다. `phone-layout-*` 은 받는 동안 안내가 바뀌어도 폰의 조준 네모와 미리보기가 움직이지 않는지
-화면 크기 둘로 잰다. 렌즈·빛·손 떨림은 시험하지 않는다 — 그건 실기기에서만 된다.
+화면 크기 둘로 잰다. `pc-code-*` 는 PC 화면을 모니터 크기와 배율별로 띄워 코드가 물리 픽셀로 몇
+px 인지 재고, `lens` 는 흐림과 잡음을 얹은 그림에서 조각을 얼마나 건지는지 본다. 진짜 렌즈·빛·손
+떨림은 시험하지 않는다 — 그건 실기기에서만 된다.
 
 ### 설계 근거
 
@@ -333,7 +358,7 @@ node scripts/cimbar-e2e.mjs --quick   # 작은 것만
 | 텍스트 입력 | `pack-text` `pack-text-name` `pack-text-count` |
 | 결과 모드 | `pack-result`, `pack-result-tab[data-result=text\|phone]`, `pack-result-panel[data-result=…]` |
 | 결과 텍스트 | `pack-output` `pack-output-text` `pack-output-copy` `pack-output-note` `pack-save` `pack-save-note` `pack-reveal` |
-| 휴대폰으로 보내기 | `pack-cimbar` (`data-state=opening\|ready\|playing\|error`, `data-fullscreen=true\|false`) `pack-cimbar-stage` `pack-cimbar-placeholder` `pack-cimbar-start` `pack-cimbar-status` `pack-cimbar-fps` `pack-cimbar-eta` `pack-cimbar-fullscreen` `pack-cimbar-auto` `pack-cimbar-nav` `pack-cimbar-prev` `pack-cimbar-next` `pack-cimbar-index` `pack-cimbar-only-row` `pack-cimbar-only` `pack-cimbar-only-go` `pack-cimbar-only-clear` `pack-cimbar-only-note` `pack-cimbar-note` |
+| 휴대폰으로 보내기 | `pack-cimbar` (`data-state=opening\|ready\|playing\|error`, `data-fullscreen=true\|false`) `pack-cimbar-stage` `pack-cimbar-placeholder` `pack-cimbar-start` `pack-cimbar-status` `pack-cimbar-fps` `pack-cimbar-eta` `pack-cimbar-fullscreen` `pack-cimbar-auto` `pack-cimbar-nav` `pack-cimbar-prev` `pack-cimbar-next` `pack-cimbar-index` `pack-cimbar-only-row` `pack-cimbar-only` `pack-cimbar-only-go` `pack-cimbar-only-clear` `pack-cimbar-only-note` `pack-cimbar-small` `pack-cimbar-note` |
 | 기본 카메라용 QR | `pack-qr-single` `pack-qr-single-toggle` `pack-qr-frame` `pack-qr-image` `pack-qr-note` |
 | 풀기 | `unpack-dropzone` `unpack-pick` `unpack-file` `unpack-file-name` `unpack-file-meta` `unpack-text` `unpack-text-clear` `unpack-source-note` `unpack-key` `unpack-key-toggle` `unpack-key-hint` `unpack-dest` `unpack-dest-pick` `unpack-submit` `unpack-progress` `unpack-progress-fill` `unpack-progress-label` `unpack-status` `unpack-reveal` |
 | 목록 행 | `row-template` (안에 `[data-field=name]` `[data-field=meta]` `[data-pk=row-remove]`) |
@@ -356,8 +381,8 @@ node scripts/cimbar-e2e.mjs --quick   # 작은 것만
 - **화면 코드 판은 테마와 상관없이 검은 바탕이어야 한다.** cimbar 는 검은 바탕 위에 색 타일을
   그리고, 네 귀의 표지(흰 사각형)가 검은 테두리 안에 서야 휴대폰이 코드를 찾는다. `.cimbar-stage`
   의 `#000` 배경과 둘레 여백(패딩)을 목업 값으로 덮어쓰지 말 것. 캔버스의 실제 크기(1040×1040)는
-  워커가 정하고 화면은 판에 맞춰 줄이기만 한다 — cimbar 는 축소에 강해서(E2E 가 700px 로 줄여도
-  풀린다) QR 처럼 정수 배율을 고집할 필요가 없다.
+  워커가 정하고, 화면에 그리는 크기는 `main.js` 가 `.cimbar-stage` 에 `--cimbar-code` 로 적는다.
+  CSS 로 따로 줄이거나 늘리지 말 것 — 크기가 [속도를 가른다](#코드의-크기--속도는-여기서-갈린다).
 - **QR 판은 어두운 테마에서도 흰 바탕이어야 한다.** 색을 반전한 QR 은 휴대폰 기본 카메라가
   읽지 못한다. `.qr-frame` 의 흰 배경과 `.qr-image` 의 `image-rendering: pixelated`, 고대비
   모드용 `forced-color-adjust: none` 을 목업 값으로 덮어쓰지 말 것. 확대 배율은 `main.js` 가

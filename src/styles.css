@@ -719,12 +719,13 @@ body[data-busy="true"] {
   justify-content: center;
 }
 
-/* 캔버스의 실제 크기(1040×1040)는 워커가 정한다. 화면에서는 판에 맞춰 줄이기만 한다 — cimbar 는
- * 축소와 흐림에 강해서(E2E 가 700px 로 줄여도 풀린다) QR 처럼 정수 배율을 고집할 필요가 없다. */
+/* 캔버스의 실제 크기(1040×1040)는 워커가 정하고, 화면의 크기(--cimbar-code)는 main.js 의 fitCimbar 가
+ * 모니터의 물리 픽셀에 맞춰 정한다. 줄여 그리면 칸의 무늬가 뭉개져 속도가 몇 배 떨어진다. */
 .cimbar-canvas {
   display: block;
-  width: 100%;
-  height: 100%;
+  flex: none;
+  width: var(--cimbar-code, 100%);
+  height: var(--cimbar-code, 100%);
   object-fit: contain;
 }
 
@@ -741,6 +742,12 @@ body[data-busy="true"] {
   min-height: 1.6em;
   font-size: 13px;
   color: var(--text);
+}
+
+.cimbar-small {
+  margin: 0;
+  font-size: 13px;
+  color: var(--error);
 }
 
 .cimbar-nav {
@@ -809,20 +816,32 @@ body[data-busy="true"] {
 }
 
 /* 전체 화면. 창 API 가 창을 모니터 가득 키우고, 여기서는 이 구역을 창 가득 펼쳐 코드를 키운다.
- * 조작 줄(시작·속도·묶음 넘기기)과 진행 줄은 남기고, 긴 안내는 감춘다. */
+ * 조작 줄(시작·속도·묶음 넘기기)과 진행 줄은 남기고, 긴 안내는 감춘다.
+ *
+ * 조작 줄은 **코드 옆에** 둔다. 1080p 모니터에서 원본 크기(1040px)를 그리려면 높이를 한 줄도 내줄 수
+ * 없다. 마지막 1fr 행이 남는 높이를 가져가야 조작 줄들이 세로로 벌어지지 않는다. */
 .cimbar[data-fullscreen="true"] {
   position: fixed;
   inset: 0;
   z-index: 100;
-  padding: 16px;
-  gap: 10px;
-  align-items: center;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 240px;
+  grid-template-rows: repeat(4, auto) minmax(0, 1fr);
+  column-gap: 0;
+  row-gap: 14px;
   background: #000;
   color: #e6e8eb;
 }
 
+.cimbar[data-fullscreen="true"] > :not(.cimbar-stage) {
+  grid-column: 2;
+  margin-right: 16px;
+}
+
 .cimbar[data-fullscreen="true"] .output-head {
-  width: 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  margin-top: 16px;
 }
 
 .cimbar[data-fullscreen="true"] .field-label,
@@ -830,16 +849,44 @@ body[data-busy="true"] {
 .cimbar[data-fullscreen="true"] .cimbar-index,
 .cimbar[data-fullscreen="true"] .cimbar-eta,
 .cimbar[data-fullscreen="true"] .cimbar-fps,
-.cimbar[data-fullscreen="true"] .cimbar-auto {
+.cimbar[data-fullscreen="true"] .cimbar-auto,
+.cimbar[data-fullscreen="true"] .btn-quiet:not(:hover) {
   color: #c9ced6;
 }
 
+/* 여백 8px — 배율 175% 까지도 1080p 높이에 1040px 이 들어간다. 바깥도 검은색이라 더 둘 필요가 없다. */
 .cimbar[data-fullscreen="true"] .cimbar-stage {
-  align-self: center;
-  /* 조작 줄 두 개(위 머리줄, 아래 진행·넘기기)를 뺀 높이 안에서 정사각형으로 가장 크게. */
-  width: min(100%, calc(100vh - 150px));
-  padding: 12px;
+  grid-column: 1;
+  grid-row: 1 / -1;
+  align-self: stretch;
+  width: auto;
+  height: 100vh;
+  aspect-ratio: auto;
+  padding: 8px;
+  box-sizing: border-box;
   border-radius: 0;
+}
+
+/* 세워 둔 모니터나 좁은 창. 옆에 둘 자리가 없으니 위아래로 쌓는다. */
+@media (max-aspect-ratio: 11/10) {
+  .cimbar[data-fullscreen="true"] {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: auto minmax(0, 1fr) auto auto auto;
+  }
+
+  .cimbar[data-fullscreen="true"] > :not(.cimbar-stage) {
+    grid-column: 1;
+    margin: 0 16px;
+  }
+
+  .cimbar[data-fullscreen="true"] .output-head {
+    margin-top: 12px;
+  }
+
+  .cimbar[data-fullscreen="true"] .cimbar-stage {
+    grid-row: 2;
+    height: auto;
+  }
 }
 
 .cimbar[data-fullscreen="true"] .cimbar-only,

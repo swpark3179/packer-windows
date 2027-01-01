@@ -40,7 +40,7 @@ export async function measure({ count }) {
     const reticle = box(q(".reticle"));
     samples.push({ name, reticle, video: box(el("scan-video")) });
     // 판이 네모 안으로 들어오면 코드를 가린다.
-    for (const hook of ["scan-progress", "scan-total", "scan-bar", "scan-list", "scan-status", "scan-stop", "scan-restart"]) {
+    for (const hook of ["scan-progress", "scan-total", "scan-bar", "scan-list", "scan-status", "scan-diag", "scan-diag-toggle", "scan-stop", "scan-restart"]) {
       const node = el(hook);
       if (!node || node.hidden || node.getClientRects().length === 0) continue;
       const [x, y, w, h] = box(node);
@@ -111,6 +111,18 @@ export async function measure({ count }) {
   other[40] ^= 0xff;
   fake.opts.onFile({ name: "c", bytes: other, id: 999 });
   await watch("다른 결과", 300);
+
+  // '자세히' 를 펼친다. 가장 긴 글이 나오는 값으로.
+  progress({ workers: 4, input: { format: "NV12", width: 2160, height: 2160, source: { width: 3840, height: 2160 } } });
+  el("scan-diag-toggle").click();
+  for (let i = 0; i < 12; i += 1) {
+    const s = fake.stats;
+    progress({
+      frames: (s.frames || 0) + 8, dropped: (s.dropped || 0) + 7, scanned: s.scanned + 8, found: s.found + 6,
+      hits: (s.hits || 0) + 3, read: s.read + 30, gained: (s.gained || 0) + 30, scanMs: (s.scanMs || 0) + 1000, fresh: s.fresh + 30,
+    });
+    await watch("자세히", 200);
+  }
 
   const distinct = (key) => [...new Set(samples.map((s) => JSON.stringify(s[key])))].map((s) => JSON.parse(s));
   return { samples: samples.length, reticle: distinct("reticle"), video: distinct("video"), covered: [...new Set(covered)] };

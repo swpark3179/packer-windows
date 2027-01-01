@@ -351,7 +351,7 @@ describe("카메라 — getUserMedia", () => {
     };
   }
 
-  it("뒤 카메라를 1080p 로 바라고, video 에 제자리 재생으로 잇는다", async () => {
+  it("뒤 카메라를 4K 로 바라고, video 에 제자리 재생으로 잇는다", async () => {
     const nav = fakeNavigator();
     const video = fakeVideo();
     const stream = await bridge.openCamera(video);
@@ -360,14 +360,31 @@ describe("카메라 — getUserMedia", () => {
     const [, constraints] = nav.calls.find(([name]) => name === "getUserMedia");
     assert.equal(constraints.audio, false);
     assert.deepEqual(constraints.video.facingMode, { ideal: "environment" });
-    assert.deepEqual(constraints.video.width, { ideal: 1920 });
-    assert.deepEqual(constraints.video.height, { ideal: 1080 });
+    assert.deepEqual(constraints.video.width, { ideal: 3840 });
+    assert.deepEqual(constraints.video.height, { ideal: 2160 });
     // iOS 는 셋 다 있어야 전체 화면으로 튀어나가지 않는다.
     assert.equal(video.muted, true);
     assert.equal(video.playsInline, true);
     assert.equal(video.attrs.playsinline, "");
     assert.equal(video.srcObject, nav.stream);
     assert.equal(video.played, 1);
+  });
+
+  it("초점을 계속 맞출 수 있는 카메라면 그렇게 하고, 모르거나 거절하면 그대로 쓴다", async () => {
+    const asked = [];
+    for (const [focusMode, fail] of [[["manual", "continuous"], false], [["continuous"], true], [undefined, false]]) {
+      const nav = fakeNavigator();
+      nav.stream.getVideoTracks = () => [{
+        getCapabilities: () => ({ focusMode }),
+        applyConstraints: async (given) => {
+          asked.push(given);
+          if (fail) throw new Error("거절");
+        },
+      }];
+      assert.equal(await bridge.openCamera(fakeVideo()), nav.stream);
+      await new Promise((r) => setTimeout(r, 0));
+    }
+    assert.deepEqual(asked, Array(2).fill({ advanced: [{ focusMode: "continuous" }] }));
   });
 
   it("닫으면 트랙을 멈추고 video 를 비운다", async () => {

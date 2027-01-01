@@ -10,7 +10,7 @@ import assert from "node:assert/strict";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { describe, it } from "node:test";
+import { afterEach, describe, it } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
@@ -23,7 +23,14 @@ import {
   parseChunkHeader,
   splitById,
 } from "../www/cimbar-meta.js";
-import { createCimbarDecoder, scanWorkerCount } from "../www/cimbar-recv.js";
+import {
+  MAX_SIDE_RGBA,
+  SAFE_SIDE,
+  centerSquare,
+  createCimbarDecoder,
+  scanWorkerCount,
+  startFramePump,
+} from "../www/cimbar-recv.js";
 
 const mobileRoot = path.dirname(path.dirname(fileURLToPath(import.meta.url)));
 const repoRoot = path.dirname(mobileRoot);
@@ -167,8 +174,8 @@ class FakeWorker {
     this.posted = [];
     setTimeout(() => this.emit({ type: "ready", ok: true }), 0);
   }
-  addEventListener(_type, fn) {
-    this.listeners.add(fn);
+  addEventListener(type, fn) {
+    if (type === "message") this.listeners.add(fn);
   }
   removeEventListener(_type, fn) {
     this.listeners.delete(fn);
@@ -381,15 +388,105 @@ describe("cimbar-recv — 디코더", () => {
     decoder.close();
   });
 
-  it("밀려 있으면 새 프레임을 버린다", async () => {
+  it("밀려 있으면 새 프레임을 버리고, 버린 것을 센다", async () => {
     const fakes = fakeWorkers();
-    const decoder = createCimbarDecoder({ ...fakes, scanWorkers: 2, maxInFlight: 2, onFile: () => {} });
+    const decoder = createCimbarDecoder({ ...fakes, scanWorkers: 2, onFile: () => {} });
+    assert.equal(decoder.wants(), false, "아직 뜨지 않았다");
+    assert.equal(decoder.stats().dropped, 0, "뜨기 전의 것은 버린 것이 아니다");
     await decoder.ready;
-    assert.equal(decoder.push(frame(chunk(1, 619, 0))), true);
-    assert.equal(decoder.push(frame(chunk(1, 619, 0))), true);
+    // 워커마다 푸는 것 하나, 대기 하나.
+    for (let i = 0; i < 4; i += 1) assert.equal(decoder.push(frame(chunk(1, 619, 0))), true);
+    assert.equal(decoder.stats().inFlight, 4);
+    assert.equal(decoder.wants(), false);
     assert.equal(decoder.push(frame(chunk(1, 619, 0))), false);
+    assert.equal(decoder.stats().dropped, 1);
     await tick();
-    assert.equal(decoder.push(frame(chunk(1, 619, 0))), true);
+    assert.equal(decoder.wants(), true);
+    assert.equal(decoder.stats().inFlight, 0);
+    decoder.close();
+  });
+
+  it("순번이 아니라 한가한 워커에 맡긴다", async () => {
+    const fakes = fakeWorkers();
+    const decoder = createCimbarDecoder({ ...fakes, scanWorkers: 2, onFile: () => {} });
+    await decoder.ready;
+    const [slow, fast] = fakes.scanners;
+    slow.onMessage = () => {}; // 답하지 않는다
+    for (let i = 0; i < 4; i += 1) {
+      assert.equal(decoder.push(frame(chunk(1, 9000, i))), true);
+      await tick();
+    }
+    assert.ok(slow.posted.length <= 2);
+    assert.ok(fast.posted.length >= 2, `빠른 워커가 ${fast.posted.length}장을 풀었다`);
+    decoder.close();
+  });
+
+  it("WASM 이 죽은 워커는 새로 띄우고, 거듭 죽으면 그림을 줄여 달라고 한다", async () => {
+    const fakes = fakeWorkers();
+    const decoder = createCimbarDecoder({ ...fakes, scanWorkers: 2, onFile: () => {} });
+    await decoder.ready;
+    const die = (msg, reply) => reply({ id: msg.id, none: "error", detail: "Aborted(OOM)", fatal: true });
+    fakes.scanners[0].onMessage = die;
+    decoder.push(frame(chunk(1, 9000, 0)));
+    await tick();
+    await tick();
+    assert.ok(fakes.scanners[0].terminated);
+    assert.equal(fakes.scanners.length, 3);
+    assert.equal(decoder.sideLimit(), Infinity, "한 번은 우연일 수 있다");
+    assert.equal(decoder.stats().inFlight, 0);
+
+    fakes.scanners[1].onMessage = die;
+    fakes.scanners[2].onMessage = die;
+    decoder.push(frame(chunk(1, 9000, 1)));
+    decoder.push(frame(chunk(1, 9000, 2)));
+    await tick();
+    await tick();
+    assert.equal(decoder.sideLimit(), SAFE_SIDE);
+
+    // 새로 뜬 워커가 일을 이어받는다.
+    decoder.push(frame(chunk(1, 9000, 3)));
+    await tick();
+    assert.equal(decoder.stats().fresh, 1);
+    decoder.close();
+  });
+
+  it("끝없이 죽으면 그만 띄우고 말한다", async () => {
+    const fakes = fakeWorkers();
+    const errors = [];
+    const make = fakes.makeScanWorker;
+    const decoder = createCimbarDecoder({
+      ...fakes,
+      makeScanWorker: () => {
+        const w = make();
+        w.onMessage = (msg, reply) => reply({ id: msg.id, none: "error", detail: "Aborted(OOM)", fatal: true });
+        return w;
+      },
+      scanWorkers: 2,
+      onFile: () => {},
+      onEvent: (kind, detail) => errors.push([kind, detail.error]),
+    });
+    await decoder.ready;
+    for (let i = 0; i < 20; i += 1) {
+      decoder.push(frame(chunk(1, 9000, i)));
+      await tick();
+    }
+    assert.ok(fakes.scanners.length < 12, `${fakes.scanners.length}개나 띄웠다`);
+    assert.ok(errors.some(([kind, error]) => kind === "error" && /OOM/.test(error)));
+    decoder.close();
+  });
+
+  it("같은 블록을 두 번 읽은 것은 진행으로 세지 않는다", async () => {
+    const fakes = fakeWorkers();
+    const decoder = createCimbarDecoder({ ...fakes, scanWorkers: 2, onFile: () => {} });
+    await decoder.ready;
+    decoder.push(frame(chunk(1, 90000, 0), chunk(1, 90000, 1)));
+    await tick();
+    decoder.push(frame(chunk(1, 90000, 1), chunk(1, 90000, 2)));
+    await tick();
+    const stats = decoder.stats();
+    assert.equal(stats.read, 4);
+    assert.equal(stats.gained, 3);
+    assert.equal(stats.hits, 2);
     decoder.close();
   });
 
@@ -398,6 +495,110 @@ describe("cimbar-recv — 디코더", () => {
     assert.equal(scanWorkerCount({ cores: 4 }), 3);
     assert.equal(scanWorkerCount({ cores: 1 }), 2);
     assert.equal(scanWorkerCount({ cores: 8, ios: true }), 2);
+  });
+});
+
+// ---------------------------------------------------------------- 프레임 펌프
+
+describe("cimbar-recv — 프레임 펌프", () => {
+  const saved = { VideoFrame: globalThis.VideoFrame, document: globalThis.document };
+  afterEach(() => Object.assign(globalThis, saved));
+
+  it("가운데 정사각형은 짝수 자리에 짝수 크기다", () => {
+    assert.deepEqual(centerSquare(3840, 2160), { x: 840, y: 0, side: 2160 });
+    assert.deepEqual(centerSquare(1080, 1920), { x: 0, y: 420, side: 1080 });
+    const odd = centerSquare(1283, 721);
+    assert.equal(odd.side, 720);
+    assert.ok(odd.x % 2 === 0 && odd.x + odd.side <= 1283);
+  });
+
+  /// 한 프레임을 돌리고 decoder 가 받은 것을 돌려준다.
+  async function pumpOnce({ format, visible, video = {}, sideLimit = Infinity, wants = true }) {
+    const copies = [];
+    const drawn = [];
+    let closed = 0;
+    globalThis.VideoFrame = class {
+      constructor() {
+        this.format = format;
+        this.visibleRect = { x: 0, y: 0, ...visible };
+        // 기기를 돌리면 보이는 크기는 가로세로가 바뀐 채로 온다.
+        this.displayWidth = visible.height;
+        this.displayHeight = visible.width;
+      }
+      allocationSize({ rect, format: as }) {
+        return rect.width * rect.height * (as === "RGBA" ? 4 : 1.5);
+      }
+      async copyTo(_pixels, params) {
+        copies.push(params);
+      }
+      close() {
+        closed += 1;
+      }
+    };
+    globalThis.document = {
+      createElement: () => ({
+        getContext: () => ({
+          drawImage: (_v, ...at) => drawn.push(at),
+          getImageData: (_x, _y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) }),
+        }),
+      }),
+    };
+    let fire = null;
+    const pushed = [];
+    const stop = startFramePump(
+      {
+        videoWidth: visible.width,
+        videoHeight: visible.height,
+        requestVideoFrameCallback: (fn) => {
+          fire = fn;
+          return 1;
+        },
+        cancelVideoFrameCallback() {},
+        ...video,
+      },
+      { wants: () => wants, sideLimit: () => sideLimit, push: (f) => pushed.push(f) },
+    );
+    const first = fire;
+    fire = null;
+    await first();
+    assert.ok(fire, "다음 프레임을 기다린다");
+    stop();
+    return { pushed, copies, drawn, closed };
+  }
+
+  it("4K NV12 는 가운데만 그대로 복사하고, 크기는 복사한 것의 크기다", async () => {
+    const { pushed, copies, closed } = await pumpOnce({ format: "NV12", visible: { width: 3840, height: 2160 } });
+    assert.deepEqual(copies[0].rect, { x: 840, y: 0, width: 2160, height: 2160 });
+    assert.deepEqual(copies[0].layout, [{ offset: 0, stride: 2160 }, { offset: 2160 * 2160, stride: 2160 }]);
+    const [f] = pushed;
+    assert.deepEqual([f.format, f.width, f.height, f.pixels.length], ["NV12", 2160, 2160, 2160 * 2160 * 1.5]);
+    assert.equal(closed, 1);
+  });
+
+  it("YUV 가 아니면 WASM 힙에 들어가게 줄여 그린다", async () => {
+    const { pushed, copies, drawn, closed } = await pumpOnce({ format: "BGRA", visible: { width: 3840, height: 2160 } });
+    assert.equal(copies.length, 0);
+    assert.deepEqual(drawn[0], [840, 0, 2160, 2160, 0, 0, MAX_SIDE_RGBA, MAX_SIDE_RGBA]);
+    assert.deepEqual([pushed[0].format, pushed[0].width], ["RGBA", MAX_SIDE_RGBA]);
+    assert.equal(closed, 1, "쓰지 않은 프레임도 놓아야 카메라가 멈추지 않는다");
+  });
+
+  it("워커가 거듭 죽어 상한이 내려가면 YUV 도 줄인다", async () => {
+    const { pushed } = await pumpOnce({
+      format: "NV12",
+      visible: { width: 3840, height: 2160 },
+      sideLimit: SAFE_SIDE,
+    });
+    assert.deepEqual([pushed[0].format, pushed[0].width], ["RGBA", SAFE_SIDE]);
+  });
+
+  it("받을 수 없으면 뜨지도 않는다", async () => {
+    const { pushed, copies, drawn } = await pumpOnce({
+      format: "NV12",
+      visible: { width: 1920, height: 1080 },
+      wants: false,
+    });
+    assert.deepEqual([pushed.length, copies.length, drawn.length], [0, 0, 0]);
   });
 });
 

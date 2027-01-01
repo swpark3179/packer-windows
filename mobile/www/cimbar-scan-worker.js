@@ -4,8 +4,10 @@
 // 가진다 — 힙이 128 MiB 로 고정이라 몇 개를 띄울지는 부르는 쪽이 정한다.
 //
 // 받는 것  { id, pixels: Uint8Array, format: "RGBA"|"NV12"|"I420", width, height }
-// 주는 것  { id, chunks: Uint8Array }      코드를 찾았고 청크가 나왔다 (길이는 청크 크기의 배수)
-//          { id, none: "nocode"|"nodata"|"error", detail? }
+// 주는 것  { id, ms, chunks: Uint8Array }      코드를 찾았고 청크가 나왔다 (길이는 청크 크기의 배수)
+//          { id, ms, none: "nocode"|"nodata"|"error", detail?, fatal? }
+//            ms 는 이 프레임에 든 시간. fatal 이면 WASM 이 죽었다(메모리 부족 따위) — 그 뒤로는 어떤
+//            프레임도 풀지 못하므로 부르는 쪽이 이 워커를 버리고 새로 띄워야 한다.
 //          { type: "ready", ok, error? }  WASM 이 떴다
 "use strict";
 
@@ -72,12 +74,14 @@ self.Module = Module;
 
 self.onmessage = (event) => {
   const msg = event.data || {};
+  const began = performance.now();
   let res;
   try {
     res = scan(msg);
   } catch (err) {
-    res = { id: msg.id, none: "error", detail: String((err && err.message) || err) };
+    res = { id: msg.id, none: "error", detail: String((err && err.message) || err), fatal: true };
   }
+  res.ms = performance.now() - began;
   if (res.chunks) self.postMessage(res, [res.chunks.buffer]);
   else self.postMessage(res);
 };

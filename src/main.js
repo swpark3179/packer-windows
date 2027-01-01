@@ -18,7 +18,7 @@
 //             pack-save, pack-save-note, pack-reveal
 //   화면 코드  pack-cimbar (data-state=opening|ready|playing|error, data-fullscreen),
 //             pack-cimbar-start, pack-cimbar-fps, pack-cimbar-eta, pack-cimbar-fullscreen,
-//             pack-cimbar-stage, pack-cimbar-placeholder, pack-cimbar-status,
+//             pack-cimbar-stage, pack-cimbar-placeholder, pack-cimbar-status, pack-cimbar-small,
 //             pack-cimbar-nav, pack-cimbar-prev, pack-cimbar-next, pack-cimbar-index,
 //             pack-cimbar-auto, pack-cimbar-only-row, pack-cimbar-only, pack-cimbar-only-go,
 //             pack-cimbar-only-clear, pack-cimbar-only-note, pack-cimbar-note
@@ -696,15 +696,75 @@ function cimbarDwell(segment) {
   return Math.ceil((Number(segment?.frames_needed) || 1) * CIMBAR_DWELL_FACTOR);
 }
 
+/// 다시 찾아간 묶음에서 그리지 않고 건너뛸 수 있는 가장 많은 프레임 수. 건너뛰기는 프레임마다
+/// 3~5ms 가 든다(실측) — 이만큼이면 10초 안쪽이다.
+const CIMBAR_MAX_SKIP = 2000;
+
 /**
- * 인코더가 처음으로 되돌아가는 주기(프레임).
+ * 다시 찾아간 묶음을 몇 프레임째부터 이을지 접는 주기.
  *
- * libcimbar 의 송신 인코더는 필요한 블록의 두 배를 낸 뒤 블록 0 부터 다시 낸다. 다시 찾아간
- * 묶음을 지난번 자리부터 이으려면 그만큼 프레임을 건너뛰어야 하는데, 건너뛰기는 프레임마다 몇
- * ms 가 든다 — 주기 너머로 건너뛰면 같은 블록을 다시 만드는 데 시간만 쓴다.
+ * libcimbar v0.6.9 의 송신 인코더는 필요한 블록의 **8배**를 낸 뒤 블록 0 부터 다시 낸다(실제 WASM 으로
+ * 쟀다 — 필요한 것이 11프레임이면 87프레임째에 돌아온다). 그보다 짧게 접으면 폰이 이미 가진 블록을
+ * 되풀이한다. 블록 번호가 16비트라 큰 묶음은 65,536블록(약 5,461프레임)에서 먼저 돌아오는데, 거기까지
+ * 건너뛰면 17초쯤 기다려야 해서 그 전에 `CIMBAR_MAX_SKIP` 으로 접는다.
  */
 function cimbarWrap(segment) {
-  return Math.max(1, 2 * ((Number(segment?.frames_needed) || 1) - 1));
+  const period = 8 * ((Number(segment?.frames_needed) || 1) - 1);
+  return Math.max(1, Math.min(period, CIMBAR_MAX_SKIP));
+}
+
+// ------------------------------------------------------------ 코드의 크기
+//
+// **속도는 여기서 갈린다.** 코드는 1040×1040 그림이고 칸 하나가 9픽셀이다. 창 안의 판(최대 560px)에
+// 배율 100% 로 그리면 절반으로 줄어 칸의 무늬가 뭉개진다 — 실제 디코더로 재면 선명하게 찍어도 조각의
+// 68%, 초점이 조금만 흐리면 25% 만 읽힌다. 원본 크기로 두면 같은 조건에서 100% 를 읽고, 카메라
+// 해상도를 올린 만큼 흐림도 견딘다.
+
+/// 코드 그림의 한 변(px). libcimbar mode B 가 1024 에 여백 16 을 붙인다.
+const CIMBAR_CODE_PX = 1040;
+/// 화면의 물리 픽셀로 이보다 작으면 느리다고 보고 전체 화면으로 키운다.
+const CIMBAR_MIN_PX = 900;
+/// 정수배로 맞출 때 지키는 가장 작은 크기(CSS px, 배율이 맞는 모니터에서 약 17cm).
+const CIMBAR_MIN_CSS = 640;
+
+/**
+ * 판 안의 자리 `room`(CSS px)에 코드를 몇 CSS px 로 그릴지.
+ *
+ * 물리 픽셀로 원본의 정수배가 되게 맞춘다 — 소수 배율은 칸마다 폭이 달라져 무늬가 흐려진다. 같은
+ * 구도로 조금 흐리게 찍으면 원본 크기는 조각의 82~89% 를, 1.25~1.5배는 54~71% 를 읽는다(실측). 다만
+ * 고해상도 노트북에서는 원본 크기가 손바닥만 해진다. 그러면 폰을 바짝 대야 해서 초점이 맞지 않으므로,
+ * 정수배가 눈에 보이는 크기로 너무 작고 자리도 많이 남으면 자리를 다 쓴다.
+ */
+function cimbarCodeSize(room, dpr) {
+  const px = Math.floor(room * dpr);
+  const snapped = Math.floor(px / CIMBAR_CODE_PX) * CIMBAR_CODE_PX;
+  const snap = snapped > 0 && (snapped / dpr >= CIMBAR_MIN_CSS || snapped >= px * 0.85);
+  return (snap ? snapped : px) / dpr;
+}
+
+/// 지금 판에 들어가는 코드의 한 변. 판이 아직 놓이지 않았으면 0.
+function cimbarRoom() {
+  const stage = el("pack-cimbar-stage");
+  if (!stage || !stage.clientWidth || !stage.clientHeight) return 0;
+  const pad = 2 * (parseFloat(getComputedStyle(stage).paddingLeft) || 0);
+  return Math.max(0, Math.min(stage.clientWidth, stage.clientHeight) - pad);
+}
+
+/// 코드가 물리 픽셀로 너무 작은지. 자리를 모르면(0) 작다고 하지 않는다.
+function cimbarTooSmall() {
+  const dpr = window.devicePixelRatio || 1;
+  const room = cimbarRoom();
+  return room > 0 && cimbarCodeSize(room, dpr) * dpr < CIMBAR_MIN_PX;
+}
+
+/// 판의 크기가 바뀔 때마다(시작, 전체 화면, 창 크기·배율) 코드 크기를 다시 정한다.
+function fitCimbar() {
+  const room = cimbarRoom();
+  if (room > 0) {
+    const size = cimbarCodeSize(room, window.devicePixelRatio || 1);
+    el("pack-cimbar-stage").style.setProperty("--cimbar-code", `${size}px`);
+  }
+  show("pack-cimbar-small", Boolean(state.cimbar?.playing) && !state.fullscreen && cimbarTooSmall());
 }
 
 /// 지금 돌 묶음 번호(0부터). '남은 묶음만' 목록이 있으면 그것만.
@@ -790,6 +850,8 @@ async function openCimbar() {
     pos: [],
     /// '남은 묶음만' 목록 (1부터). 없으면 null.
     only: null,
+    /// 사람이 전체 화면에서 나왔다. 이 탭에 머무는 동안은 다시 키우지 않는다.
+    windowed: false,
   };
   state.cimbar = c;
   const dest = state.packed.dest;
@@ -876,6 +938,8 @@ async function startCimbar() {
   }
 
   c.playing = true;
+  // 창 안의 코드가 작으면 몇 배 느려진다. 누르라고 적어 두는 것으로는 모르고 지나가므로 바로 키운다.
+  if (!state.fullscreen && !c.windowed && cimbarTooSmall()) void setCimbarFullscreen(true);
   // 결과 패널은 묶기 화면의 맨 아래라서 코드 판이 창 밖에 있기 쉽다. 폰을 들이대기 전에 보이게 한다.
   el("pack-cimbar-stage")?.scrollIntoView?.({ block: "nearest", behavior: "smooth" });
   const order = cimbarOrder(c);
@@ -1101,6 +1165,13 @@ async function setCimbarFullscreen(on) {
   } catch {
     // 권한이 없거나 플랫폼이 거절했다. CSS 로 창 안을 채운 것으로 충분하다.
   }
+  fitCimbar();
+}
+
+/// 사람이 전체 화면을 켜거나 껐다. 끈 것은 기억해서 다시 시작할 때 또 키우지 않는다.
+function toggleCimbarFullscreen(on) {
+  if (state.cimbar) state.cimbar.windowed = !on;
+  void setCimbarFullscreen(on);
 }
 
 /// 기본 카메라용 QR 한 장을 보거나 감춘다. 보는 동안 화면 코드는 멈춘다 — 두 그림이 한
@@ -1273,6 +1344,7 @@ function renderCimbar() {
   setText("pack-cimbar-note", cimbarNote(c));
   setText("pack-cimbar-eta", cimbarEta(c));
   renderCimbarProgress();
+  fitCimbar();
   refreshButtons();
 }
 
@@ -1550,15 +1622,17 @@ function wireEvents() {
   });
   el("pack-cimbar-auto")?.addEventListener("change", renderCimbar);
   el("pack-cimbar-fullscreen")?.addEventListener("click", () =>
-    void setCimbarFullscreen(!state.fullscreen),
+    toggleCimbarFullscreen(!state.fullscreen),
   );
   // 전체 화면에서는 Esc 로 나온다. 창 API 의 전체 화면은 브라우저의 것과 달리 Esc 를 스스로
   // 받지 않는다.
   document.addEventListener("keydown", (event) => {
     if (event.key !== "Escape" || !state.fullscreen) return;
     event.preventDefault();
-    void setCimbarFullscreen(false);
+    toggleCimbarFullscreen(false);
   });
+  // 창 크기와 배율(다른 모니터로 옮김)이 바뀌면 `resize` 가 온다. 전체 화면도 창이 다 커진 뒤에 온다.
+  window.addEventListener("resize", fitCimbar);
   document.addEventListener("keydown", onCimbarKey);
   el("pack-cimbar-only-go")?.addEventListener("click", applyCimbarOnly);
   el("pack-cimbar-only-clear")?.addEventListener("click", clearCimbarOnly);
