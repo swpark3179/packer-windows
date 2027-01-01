@@ -9,7 +9,7 @@
 // libcimbar 의 C API 를 직접 부르는 워커는 `cimbar-scan-worker.js` / `cimbar-sink-worker.js` 다.
 "use strict";
 
-import { createSlotGuard, joinChunks, splitById } from "./cimbar-meta.js";
+import { CHUNK_BYTES, FRAME_CHUNKS, createChunkStore, createSlotGuard, joinChunks, splitById } from "./cimbar-meta.js";
 
 /** 한꺼번에 워커들에 맡겨 둘 수 있는 프레임 수. 넘으면 새 프레임을 버린다 (밀리면 낡은 프레임만 쌓인다). */
 export const MAX_IN_FLIGHT = 12;
@@ -40,6 +40,10 @@ export function createCimbarDecoder(opts) {
   const maxInFlight = opts.maxInFlight || MAX_IN_FLIGHT;
 
   const guard = createSlotGuard();
+  /// 받다 만 묶음의 청크. 조립기를 비워도 남는다.
+  const store = createChunkStore();
+  /// 지금 조립기가 청크를 다 가지고 있는 파일. 여기 없으면 보관분부터 되먹여야 한다.
+  const fed = new Set();
   const scanners = [];
   let next = 0;
   let inFlight = 0;
@@ -47,10 +51,15 @@ export function createCimbarDecoder(opts) {
   let decoded = 0;
   /// 코드를 찾은 프레임 (읽었든 못 읽었든). 0 이면 카메라가 화면 코드를 못 보고 있다.
   let found = 0;
+  /// 스캔을 마친 프레임과, 거기서 건진 청크. 둘의 비율이 "얼마나 잘 맞춰 대고 있는가" 다.
+  let scanned = 0;
+  let read = 0;
   /// 조립기로 넘긴 청크. 이것이 늘어야 진행이 있다.
   let fresh = 0;
   /// 이미 다 받은 파일의 청크 — 버렸다. 이것만 늘면 PC 가 받은 묶음을 다시 보여 주고 있다.
   let stale = 0;
+  /// 마지막으로 버린 청크의 encode_id — PC 가 지금 어느 묶음에 머물러 있는지 말해 준다.
+  let staleEncodeId = null;
   /// 마지막으로 조립기로 넘긴 파일의 id.
   let current = null;
   let closed = false;
@@ -75,7 +84,19 @@ export function createCimbarDecoder(opts) {
   }
 
   function stats() {
-    return { frames, decoded, found, fresh, stale, current, inFlight, partials: guard.partials() };
+    return {
+      frames,
+      scanned,
+      read,
+      decoded,
+      found,
+      fresh,
+      stale,
+      staleEncodeId,
+      current,
+      inFlight,
+      partials: store.partials(),
+    };
   }
 
   function report() {
@@ -87,11 +108,13 @@ export function createCimbarDecoder(opts) {
     sink = mine;
     sinkOk = false;
     sinkQueue = [];
+    fed.clear();
     mine.addEventListener("message", (event) => {
       if (mine !== sink) return; // 버린 워커의 늦은 응답
       const data = event.data || {};
       if (data.type === "file") {
         guard.finish(data.id);
+        store.drop(data.id);
         decoded += 1;
         onFile({ name: data.name, bytes: data.bytes, id: data.id });
         report();
@@ -127,12 +150,15 @@ export function createCimbarDecoder(opts) {
   function onScan(data) {
     inFlight = Math.max(0, inFlight - 1);
     if (closed) return;
+    scanned += 1;
     if (data.chunks || data.none === "nodata") found += 1;
     if (!data.chunks) return;
+    read += Math.floor(data.chunks.length / CHUNK_BYTES);
     for (const { header, headers, chunks } of splitById(data.chunks).values()) {
       const verdict = guard.admit(header, chunks.length);
       if (verdict === "done") {
         stale += chunks.length;
+        staleEncodeId = header.encodeId;
         continue;
       }
       if (verdict === "wait") continue;
@@ -141,7 +167,15 @@ export function createCimbarDecoder(opts) {
       if (verdict === "reset") {
         resetSink(header).catch((err) => onEvent("error", { where: "sink", error: String(err) }));
       }
-      for (const h of headers) guard.note(h);
+      if (!fed.has(header.id)) {
+        // 새로 뜬 조립기다. 전에 받아 둔 것이 있으면 그것부터 — 프레임 한 장 크기씩 넘긴다.
+        const kept = store.chunks(header.id);
+        for (let at = 0; at < kept.length; at += FRAME_CHUNKS) {
+          postSink(joinChunks(kept.slice(at, at + FRAME_CHUNKS)));
+        }
+        fed.add(header.id);
+      }
+      headers.forEach((h, i) => store.add(h, chunks[i]));
       postSink(joinChunks(chunks));
     }
     report();
@@ -186,17 +220,20 @@ export function createCimbarDecoder(opts) {
       return true;
     },
 
-    /** 진행 중인 조립을 모두 버린다. */
+    /** 진행 중인 조립을 모두 버린다. 보관분도 함께 버린다. */
     reset() {
+      store.clear();
       return resetSink(null);
     },
 
     /**
      * 다 받았던 파일을 잊는다 — 그 파일을 다시 받을 수 있게 한다. 받은 바이트가 봉투 검사에서
-     * 떨어졌을 때 쓴다. 조립기도 다 받은 id 를 기억하고 버리므로 함께 새로 띄운다.
+     * 떨어졌을 때 쓴다. 조립기도 다 받은 id 를 기억하고 버리므로 함께 새로 띄운다. 다른 묶음의
+     * 진행은 보관함에 남아 있어 잃지 않는다.
      */
     forget(id) {
       guard.forget(id);
+      store.drop(id);
       return resetSink(null);
     },
 

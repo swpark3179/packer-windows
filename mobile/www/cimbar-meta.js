@@ -19,6 +19,8 @@
 export const CHUNK_BYTES = 625;
 /** 청크 머리말 크기. */
 export const CHUNK_HEADER = 6;
+/** mode B 프레임 한 장이 싣는 청크 수. */
+export const FRAME_CHUNKS = 12;
 /** 칸 수 — libcimbar 의 `stream_slot()` 은 `encode_id & 7` 이다. */
 export const SLOTS = 8;
 /**
@@ -79,14 +81,14 @@ export function joinChunks(chunks) {
  *   "reset"  문턱을 넘었다 — 조립기를 비우고 다시 띄운 뒤 넘긴다 (`reset()` 을 부른 다음).
  */
 export function createSlotGuard() {
-  /** slot → { id, size, blocks: Set } */
+  /** slot → 그 칸을 차지한 파일 id */
   const active = new Map();
   /** 칸을 기다리는 파일 id → 쌓인 청크 수 */
   const pending = new Map();
   const done = new Set();
 
   function claim(header) {
-    active.set(header.slot, { id: header.id, size: header.size, encodeId: header.encodeId, blocks: new Set() });
+    active.set(header.slot, header.id);
     pending.delete(header.id);
   }
 
@@ -94,32 +96,26 @@ export function createSlotGuard() {
     admit(header, n = 1) {
       if (done.has(header.id)) return "done";
       const owner = active.get(header.slot);
-      if (!owner) {
+      if (owner === undefined) {
         claim(header);
         return "send";
       }
-      if (owner.id === header.id) return "send";
+      if (owner === header.id) return "send";
       const seen = (pending.get(header.id) || 0) + n;
       pending.set(header.id, seen);
       return seen >= TAKEOVER_CHUNKS ? "reset" : "wait";
     },
 
-    /** 조립기를 새로 띄운 직후. 진행 중이던 것은 모두 사라졌다. `header` 의 파일이 칸을 갖는다. */
+    /** 조립기를 새로 띄운 직후. 조립기 안의 진행은 모두 사라졌다. `header` 의 파일이 칸을 갖는다. */
     reset(header) {
       active.clear();
       pending.clear();
       if (header) claim(header);
     },
 
-    /** 넘긴 블록을 적어 둔다 — 진행률 계산용. */
-    note(header) {
-      const owner = active.get(header.slot);
-      if (owner && owner.id === header.id) owner.blocks.add(header.blockId);
-    },
-
     finish(id) {
       done.add(id);
-      for (const [slot, owner] of active) if (owner.id === id) active.delete(slot);
+      for (const [slot, owner] of active) if (owner === id) active.delete(slot);
       pending.delete(id);
     },
 
@@ -131,22 +127,67 @@ export function createSlotGuard() {
     forget(id) {
       done.delete(id);
     },
+  };
+}
 
-    /** 이 파일의 진행 (0~1). 장부에 없으면 null. */
-    progress(id) {
-      for (const owner of active.values()) {
-        if (owner.id === id) return Math.min(1, owner.blocks.size / blocksNeeded(owner.size));
-      }
-      return null;
+/**
+ * 보관할 청크의 상한. 아직 못 받은 묶음만 들고 있으므로 한 컨테이너(128 MiB)면 머리말까지 쳐도 이
+ * 안이다. 다른 결과의 묶음까지 쌓여 넘치면 가장 오래 손대지 않은 것부터 버린다.
+ */
+export const MAX_STORE_BYTES = 136 * 1024 * 1024;
+
+/**
+ * 아직 다 못 받은 파일들의 청크 보관함.
+ *
+ * 조립기의 진행은 WASM 힙 안에만 있고, 칸이 겹치면 통째로 비워야 한다. 묶음이 9개를 넘으면 PC 가
+ * 한 바퀴 도는 동안 반드시 겹친다 — 보관함이 없으면 그때마다 **모든 묶음의 진행**이 사라진다.
+ * 여기 남겨 두었다가 그 묶음이 다시 비치면 새 조립기에 되먹인다 (`cimbar-recv.js`).
+ */
+export function createChunkStore({ maxBytes = MAX_STORE_BYTES } = {}) {
+  /** id → { header, blocks: Map<blockId, Uint8Array> }. 마지막에 손댄 것이 맨 뒤다. */
+  const files = new Map();
+  let bytes = 0;
+
+  function drop(id) {
+    const file = files.get(id);
+    if (!file) return;
+    bytes -= file.blocks.size * CHUNK_BYTES;
+    files.delete(id);
+  }
+
+  return {
+    add(header, chunk) {
+      const file = files.get(header.id) ?? { header, blocks: new Map() };
+      files.delete(header.id);
+      files.set(header.id, file);
+      if (file.blocks.has(header.blockId)) return;
+      // 프레임 버퍼의 일부를 붙잡으면 버퍼 전체가 남는다. 떼어 둔다.
+      file.blocks.set(header.blockId, chunk.slice());
+      bytes += CHUNK_BYTES;
+      while (bytes > maxBytes && files.size > 1) drop(files.keys().next().value);
     },
 
-    /** 진행 중인 파일들. */
+    /** 이 파일의 청크 전부. */
+    chunks(id) {
+      return [...(files.get(id)?.blocks.values() ?? [])];
+    },
+
+    drop,
+
+    clear() {
+      files.clear();
+      bytes = 0;
+    },
+
+    bytes: () => bytes,
+
+    /** 받다 만 파일들과 그 진행 (0~1). */
     partials() {
-      return [...active.values()].map((o) => ({
-        id: o.id,
-        encodeId: o.encodeId,
-        size: o.size,
-        progress: Math.min(1, o.blocks.size / blocksNeeded(o.size)),
+      return [...files.values()].map(({ header, blocks }) => ({
+        id: header.id,
+        encodeId: header.encodeId,
+        size: header.size,
+        progress: Math.min(1, blocks.size / blocksNeeded(header.size)),
       }));
     },
   };

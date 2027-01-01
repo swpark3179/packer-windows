@@ -14,6 +14,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { drive, install } from "./cimbar-e2e/phone-app.js";
+import { installFakeReceiver, measure } from "./cimbar-e2e/phone-layout.js";
 
 const require = createRequire(import.meta.url);
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
@@ -60,6 +61,12 @@ const APP_SCENARIOS = [
   },
 ];
 
+/// 받기 화면의 안내가 바뀌는 동안 조준 네모와 미리보기가 제자리에 있는지 (`cimbar-e2e/phone-layout.js`).
+const LAYOUT_SCENARIOS = [
+  { name: "phone-layout-360x640", viewport: { width: 360, height: 640 }, count: 22 },
+  { name: "phone-layout-390x844", viewport: { width: 390, height: 844 }, count: 22 },
+];
+
 const SCENARIOS = [
   {
     name: "small-roundtrip",
@@ -77,7 +84,8 @@ const SCENARIOS = [
     quick: true,
     // 같은 크기·같은 칸(encodeId 3 과 11 → 슬롯 3)인 두 묶음. a 를 다 받기 전에 b 로 넘어간다.
     // 슬롯 가드가 없으면 b 의 블록이 a 의 칸에 섞여 들어가 둘 다 틀어진다. 가드는 칸을 비우고
-    // b 를 받게 한다 (a 의 진행은 잃는다 — 그다음 방문에서 다시 받는다).
+    // b 를 받게 한다. a 의 청크는 보관해 두었다가 되먹이므로, 다시 찾으면 남은 만큼(20장 안팎)만
+    // 더 받으면 된다 — 처음부터면 43장이 든다.
     opts: {
       items: [
         { name: "a.pkc", size: 300_000, seed: 3, encodeId: 3 },
@@ -86,6 +94,7 @@ const SCENARIOS = [
       visits: [{ name: "a.pkc", frames: 25 }, { name: "b.pkc" }, { name: "a.pkc" }],
     },
     expectReset: true,
+    lastVisitAtMost: 28,
   },
   {
     name: "neighbour-slots-keep-progress",
@@ -155,6 +164,7 @@ async function main() {
     let ok = okAll && res.results.every((r) => r.ok);
     if (sc.expectReset && resets === 0) ok = false;
     if (sc.expectNoReset && resets > 0) ok = false;
+    if (sc.lastVisitAtMost && res.shown.at(-1).frames > sc.lastVisitAtMost) ok = false;
     if (!ok) failed += 1;
     console.log(
       `${ok ? "ok  " : "FAIL"} ${sc.name}: ${res.total} frames, ${res.ms} ms (load ${res.loadMs} ms), resets=${resets}, ` +
@@ -181,6 +191,26 @@ async function main() {
     if (process.env.CIMBAR_E2E_SHOT) await phone.screenshot({ path: process.env.CIMBAR_E2E_SHOT });
     await phone.close();
   }
+
+  // 서로 상관없는 화면이고 WASM 도 쓰지 않는다 — 한꺼번에 잰다.
+  await Promise.all(
+    LAYOUT_SCENARIOS.filter((sc) => !only || sc.name === only).map(async (sc) => {
+      const phone = await browser.newPage({ viewport: sc.viewport, deviceScaleFactor: 2 });
+      phone.on("pageerror", (e) => errors.push(`[layout] ${e}`));
+      await phone.addInitScript(`(${install.toString()})()`);
+      await phone.addInitScript(`(${installFakeReceiver.toString()})()`);
+      await phone.goto(`http://127.0.0.1:${port}/mobile/www/index.html`);
+      await phone.waitForFunction(() => window.__receiver?.opts);
+      const res = await phone.evaluate(`(${measure.toString()})(${JSON.stringify({ count: sc.count })})`);
+      const ok = res.reticle.length === 1 && res.video.length === 1 && res.covered.length === 0;
+      if (!ok) failed += 1;
+      console.log(`${ok ? "ok  " : "FAIL"} ${sc.name}: ${JSON.stringify(res)}`);
+      if (process.env.CIMBAR_E2E_SHOT) {
+        await phone.screenshot({ path: process.env.CIMBAR_E2E_SHOT.replace(/(\.png)?$/, `-${sc.name}.png`) });
+      }
+      await phone.close();
+    }),
+  );
 
   if (errors.length) {
     console.log("page errors:\n  " + errors.join("\n  "));

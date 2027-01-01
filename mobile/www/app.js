@@ -20,6 +20,7 @@ import {
   takeContainer,
 } from "./segments.js";
 
+import { FRAME_CHUNKS } from "./cimbar-meta.js";
 import { createCimbarDecoder, scanWorkerCount, startFramePump } from "./cimbar-recv.js";
 
 import {
@@ -87,6 +88,8 @@ const state = {
   foreign: null,
   /// 마지막으로 보여 준 경고. 같은 경고로 매 프레임 진동하지 않게 한다.
   lastWarning: "",
+  /// 방금 다 받은 파일의 id. PC 가 다음 묶음으로 넘어올 때까지 '넘겨 주세요' 를 띄워 둔다.
+  doneId: null,
   /// 앱이 백그라운드로 가서 카메라를 놓았을 때, 돌아오면 다시 시작할지.
   resume: false,
   /// 저장·보내기가 도는 중인지. 두 버튼을 함께 잠근다.
@@ -94,7 +97,7 @@ const state = {
   /// 진행 막대의 지연 표시 상태. `shownAt` 이 0이면 아직 띄우지 않았다.
   busy: { timer: null, shownAt: 0, done: 0, total: 0, phase: "" },
   /// 받는 동안의 **움직임**을 재는 계기. 자세한 것은 아래 '계기' 절에.
-  meter: { timer: null, last: null, startedAt: 0, freshAt: 0, foundAt: 0, staleAt: 0, partial: null, rate: 0 },
+  meter: { timer: null, last: null, startedAt: 0, freshAt: 0, foundAt: 0, staleAt: 0, track: null, ticks: [], aim: "none" },
 };
 
 /// 화면 코드를 푸는 쪽. 실제로는 `cimbar-recv.js` 의 WASM 워커들이다.
@@ -187,14 +190,13 @@ function warn(text, tone = "warn") {
 const CHIP_LIMIT = 24;
 
 /**
- * 지금 받고 있는 묶음. 디코더가 마지막으로 조립기에 넘긴 파일을 먼저 고르고, 없으면 가장 많이
- * 모인 것을 고른다. 다른 컨테이너의 것이나 이미 받은 묶음은 뺀다.
+ * 받다 만 묶음들. 다른 컨테이너의 것이나 이미 받은 묶음은 뺀다.
  *
- * @returns {{index: number | null, progress: number, size: number} | null}
+ * @returns {{id: number, index: number | null, progress: number, size: number}[]}
  */
-function currentPartial() {
+function knownPartials() {
   const info = state.recv;
-  if (!info) return null;
+  if (!info) return [];
   const { assembly } = state;
   const candidates = [];
   for (const partial of info.partials ?? []) {
@@ -202,9 +204,27 @@ function currentPartial() {
     if (assembly.sha !== null && (index === null || assembly.have.has(index))) continue;
     candidates.push({ ...partial, index });
   }
-  if (candidates.length === 0) return null;
-  const current = candidates.find((c) => c.id === info.current);
-  return current ?? candidates.reduce((a, b) => (b.progress > a.progress ? b : a));
+  return candidates;
+}
+
+/**
+ * 지금 받고 있는 묶음 — 디코더가 마지막으로 조립기에 넘긴 파일이다. 덜 받고 넘어간 다른 묶음을
+ * 대신 내놓지 않는다. 비치지도 않는 묶음을 "받는 중" 이라고 하면 왜 안 오르는지 알 수 없다.
+ */
+function currentPartial() {
+  return knownPartials().find((p) => p.id === state.recv.current) ?? null;
+}
+
+/**
+ * PC 에서 무엇을 눌러야 하는가. `from`(0부터) 다음으로 아직 못 받은 묶음을 찾는다.
+ *
+ * 바로 다음 묶음이면 PC 의 버튼 이름으로, 건너뛰어야 하면 번호로 말한다.
+ */
+function nextStep(from) {
+  const missing = missingSegments(state.assembly);
+  const next = missing.find((n) => n > from + 1) ?? missing[0];
+  const after = ((from + 1) % state.assembly.count) + 1;
+  return next === after ? "PC 에서 '다음 묶음'(→)을 눌러 주세요" : `PC 에서 ${next}번 묶음으로 넘겨 주세요`;
 }
 
 function renderChips(partial) {
@@ -224,13 +244,16 @@ function renderChips(partial) {
     return;
   }
   const active = partial?.index ?? null;
+  const parts = new Map(knownPartials().map((p) => [p.index, Math.floor(p.progress * 100)]));
   const chips = [];
   for (let index = 0; index < count; index += 1) {
     const chip = template.content.firstElementChild.cloneNode(true);
     const got = have.has(index);
     chip.dataset.got = got ? "true" : "false";
     if (!got && index === active) chip.dataset.active = "true";
-    const what = got ? "받음" : index === active ? "받는 중" : "아직";
+    const part = got ? 0 : (parts.get(index) ?? 0);
+    if (part > 0) chip.style.setProperty("--part", `${part}%`);
+    const what = got ? "받음" : index === active ? "받는 중" : part > 0 ? `${part}% 받아 둠` : "아직";
     chip.setAttribute("aria-label", `${index + 1}번 묶음 ${what}`);
     const label = chip.querySelector("[data-field=index]");
     if (label) label.textContent = String(index + 1);
@@ -262,8 +285,8 @@ function render() {
     setText(
       "scan-total",
       partial
-        ? "첫 묶음을 받는 중 — 다 받으면 전체 묶음 수를 알려 줍니다"
-        : "PC 화면의 코드를 비추면 바로 받기 시작합니다",
+        ? "첫 묶음을 받는 중"
+        : "비추면 바로 받기 시작합니다",
     );
   } else if (isComplete(assembly)) {
     setText("scan-total", "다 받았습니다");
@@ -292,7 +315,7 @@ function renderBar(partial, percent) {
 
   let label;
   if (!partial) {
-    label = state.scanning ? "화면 코드를 찾는 중…" : "";
+    label = !state.scanning ? "" : state.doneId !== null ? "다음 묶음을 기다리는 중…" : "화면 코드를 찾는 중…";
   } else {
     // 묶음의 크기는 청크 머리말에 적힌 압축 뒤 크기다. 컨테이너는 이미 압축·암호화돼 있어 거의
     // 그대로라 "약" 을 붙여 말한다.
@@ -301,9 +324,11 @@ function renderBar(partial, percent) {
   }
   setText("scan-bar-label", label);
 
-  const note = meterNote(partial);
-  show("scan-bar-note", note !== "");
-  setText("scan-bar-note", note);
+  // 비어 있어도 감추지 않는다 — 줄이 생겼다 사라지면 판이 들썩인다 (자리는 CSS 가 잡아 둔다).
+  setText("scan-bar-note", meterNote(partial));
+
+  const reticle = el("reticle");
+  if (reticle && reticle.dataset.aim !== state.meter.aim) reticle.dataset.aim = state.meter.aim;
 }
 
 // ---------------------------------------------------------------- 계기
@@ -315,6 +340,17 @@ const METER_TICK_MS = 1000;
 /// 걸리므로 그보다는 넉넉해야 하고, 그보다 길면 사용자가 이미 폰을 내려놓은 뒤다.
 const STALL_MS = 3000;
 
+/// 남은 시간을 셈할 때 돌아보는 길이. 짧으면 초마다 널뛰고, 길면 자세를 고쳐도 한참 그대로다.
+const RATE_WINDOW_MS = 10_000;
+/// 이만큼은 재 본 뒤에 남은 시간을 말한다.
+const RATE_MIN_SAMPLES = 3;
+
+/// 조준이 어떤지 가리는 데 돌아보는 눈금 수(초).
+const AIM_TICKS = 3;
+/// 스캔한 프레임에 실린 청크 가운데 이만큼을 건지면 "잘 읽힌다". 카메라(30 fps)가 PC(15 fps)보다
+/// 빨라 화면이 바뀌는 순간을 찍은 프레임이 늘 섞이므로, 다 건지기를 바라지 않는다.
+const AIM_GOOD = 1 / 3;
+
 /**
  * 진행 막대 아래 줄. **남은 시간, 혹은 왜 진행이 없는지.**
  *
@@ -322,6 +358,9 @@ const STALL_MS = 3000;
  *   - 코드가 아예 안 보인다            → 겨냥을 고친다.
  *   - 코드는 보이는데 읽히지 않는다     → 가까이, 흔들리지 않게.
  *   - 읽히는데 이미 받은 묶음이다       → PC 에서 남은 묶음으로 넘긴다.
+ *
+ * 진행이 있을 때도 얼마나 잘 읽히는지를 함께 말한다. 조금만 고쳐 대도 몇 배 빨라지는데, 그 사실을
+ * 모르면 남은 시간만 보고 기다리게 된다.
  */
 function meterNote(partial) {
   const { meter } = state;
@@ -332,10 +371,9 @@ function meterNote(partial) {
   if (quiet >= STALL_MS) {
     const seconds = Math.round(quiet / 1000);
     if (now - meter.staleAt < STALL_MS) {
-      const missing = missingSegments(state.assembly);
-      const { text, more } = summarizeIndices(missing);
-      const list = missing.length > 0 ? ` (남은 묶음 ${text}${more > 0 ? " …" : ""})` : "";
-      return `이미 받은 묶음이 비치고 있습니다 — PC 에서 남은 묶음으로 넘겨 주세요${list}`;
+      const shown = segmentOfEncodeId(state.assembly, state.recv?.staleEncodeId ?? -1);
+      const what = shown === null ? "PC 에서 남은 묶음으로 넘겨 주세요" : nextStep(shown);
+      return `이미 받은 묶음이 비치고 있습니다 — ${what}`;
     }
     if (now - meter.foundAt < STALL_MS) {
       return `${seconds}초째 코드가 읽히지 않습니다 — 조금 더 가까이, 흔들리지 않게 비춰 주세요`;
@@ -343,11 +381,33 @@ function meterNote(partial) {
     return `${seconds}초째 화면 코드가 보이지 않습니다 — 코드가 네모 안에 꽉 차게 비춰 주세요`;
   }
 
+  if (!partial) return "";
+  const aim =
+    meter.aim === "good"
+      ? "잘 읽히고 있습니다"
+      : meter.aim === "weak"
+        ? "드문드문 읽힙니다 — 네모에 꽉 차게, 더 가까이"
+        : "";
   // 속도를 모르면 남은 시간도 지어내지 않는다.
-  if (partial && meter.rate > 0.0005) {
-    return `이 묶음 남은 시간 ${etaText((1 - partial.progress) / meter.rate)}`;
-  }
-  return "";
+  const rate = progressRate(partial);
+  const eta = rate > 0.0005 ? `이 묶음 남은 시간 ${etaText((1 - partial.progress) / rate)}` : "";
+  return [aim, eta].filter(Boolean).join(" · ");
+}
+
+/// 지금 받는 묶음이 1초에 얼마나 오르는지 (0~1). 아직 모르면 0.
+function progressRate(partial) {
+  const { track } = state.meter;
+  if (!track || track.id !== partial.id || track.points.length < RATE_MIN_SAMPLES) return 0;
+  const first = track.points[0];
+  const last = track.points.at(-1);
+  return Math.max(0, last.progress - first.progress) / ((last.at - first.at) / 1000);
+}
+
+/// 최근 몇 초의 스캔 결과로 조준을 가린다: `"good" | "weak" | "none"`.
+function aimOf(ticks) {
+  const sum = (key) => ticks.reduce((n, tick) => n + tick[key], 0);
+  if (sum("found") === 0) return "none";
+  return sum("read") >= sum("scanned") * FRAME_CHUNKS * AIM_GOOD ? "good" : "weak";
 }
 
 /// 남은 시간. 정확한 척하지 않는다 — 속도가 초마다 흔들리므로 십 초·분 단위로만 끊는다.
@@ -363,7 +423,7 @@ function etaText(seconds) {
  * 계기를 돌린다. 청크가 들어오지 **않는** 동안에도 화면이 말을 해야 해서 시계가 필요하다.
  *
  * 눈금마다 디코더의 세는 값(`found` · `fresh` · `stale`)이 지난 눈금보다 늘었는지 보고, 지금 받는
- * 묶음의 진행이 1초에 얼마나 올랐는지로 속도를 고른다.
+ * 묶음의 진행을 적어 두었다가 최근 10초의 기울기로 속도를 잰다.
  */
 function startMeter() {
   const { meter } = state;
@@ -374,8 +434,9 @@ function startMeter() {
   meter.freshAt = 0;
   meter.foundAt = 0;
   meter.staleAt = 0;
-  meter.partial = null;
-  meter.rate = 0;
+  meter.track = null;
+  meter.ticks = [];
+  meter.aim = "none";
 
   const timer = setInterval(tickMeter, METER_TICK_MS);
   // 노드에서는 타이머가 프로세스를 붙잡아 테스트가 끝나지 못한다. 브라우저의 `setInterval` 은
@@ -391,8 +452,9 @@ function stopMeter() {
     meter.timer = null;
   }
   meter.startedAt = 0;
-  meter.rate = 0;
-  meter.partial = null;
+  meter.track = null;
+  meter.ticks = [];
+  meter.aim = "none";
 }
 
 function tickMeter() {
@@ -404,18 +466,23 @@ function tickMeter() {
   if (stats.fresh > last.fresh) meter.freshAt = now;
   if (stats.found > last.found) meter.foundAt = now;
   if (stats.stale > last.stale) meter.staleAt = now;
+  meter.ticks = [
+    ...meter.ticks.slice(1 - AIM_TICKS),
+    { scanned: stats.scanned - last.scanned, found: stats.found - last.found, read: stats.read - last.read },
+  ];
+  meter.aim = aimOf(meter.ticks);
   meter.last = stats;
   state.recv = stats;
 
   const partial = currentPartial();
-  if (partial && meter.partial && partial.id === meter.partial.id) {
-    const gained = Math.max(0, partial.progress - meter.partial.progress);
-    // 지수 이동 평균. 인식이 한 번 끊길 때마다 숫자가 0으로 떨어졌다 돌아오면 읽을 수 없다.
-    meter.rate = meter.rate === 0 ? gained : meter.rate * 0.6 + gained * 0.4;
+  if (!partial) {
+    meter.track = null;
   } else {
-    meter.rate = 0;
+    if (meter.track?.id !== partial.id) meter.track = { id: partial.id, points: [] };
+    const { points } = meter.track;
+    points.push({ at: now, progress: partial.progress });
+    while (now - points[0].at > RATE_WINDOW_MS) points.shift();
   }
-  meter.partial = partial ? { id: partial.id, progress: partial.progress } : null;
 
   render();
 }
@@ -443,7 +510,9 @@ function makeDecoder() {
     }),
     onFile: (file) => void receiveFile(file),
     onProgress: (info) => {
+      const before = state.recv?.current ?? null;
       state.recv = info;
+      if (info.current !== before) onSwitch(before, info.current);
       if (state.scanning) render();
     },
     onEvent: (kind, detail) => {
@@ -461,10 +530,29 @@ function makeDecoder() {
   return decoder;
 }
 
+/**
+ * PC 가 다른 묶음으로 넘어왔다 (`before` · `now` 는 파일 id).
+ *
+ * 덜 받은 채 넘어왔으면 그 사실과, **받아 둔 것이 남아 있다**는 것을 말한다. 막대는 새 묶음의 0%
+ * 부터 다시 시작하므로, 말하지 않으면 받은 것이 사라진 줄 안다.
+ */
+function onSwitch(before, now) {
+  if (state.doneId !== null && now !== state.doneId) {
+    state.doneId = null;
+    setStatus("");
+  }
+  const left = before === null ? null : knownPartials().find((p) => p.id === before);
+  const percent = left ? Math.floor(left.progress * 100) : 0;
+  if (percent === 0) return;
+  const which = left.index === null ? "앞 묶음" : `${left.index + 1}번 묶음`;
+  setStatus(`${which}은 ${percent}% 까지 받아 두었습니다 — PC 에서 다시 비추면 이어서 받습니다`);
+}
+
 function closeDecoder() {
   state.decoder?.close();
   state.decoder = null;
   state.recv = null;
+  state.doneId = null;
 }
 
 async function beginScan() {
@@ -537,10 +625,16 @@ async function receiveFile(file) {
 
   if (result.status === "added") {
     state.lastWarning = "";
-    void buzz("tick");
-    if (result.count > 1) setStatus(`${result.index + 1}번 묶음을 받았습니다 — 그대로 비추고 계세요`);
+    if (isComplete(state.assembly)) {
+      render();
+      void finish();
+      return;
+    }
+    // PC 는 폰이 다 받았는지 모른다. 사람이 넘겨 주어야 하므로 분명한 진동으로 알린다.
+    void buzz("done");
+    state.doneId = file.id ?? null;
+    setStatus(`${result.index + 1}번 묶음 완료 — ${nextStep(result.index)}`, "done");
     render();
-    if (isComplete(state.assembly)) void finish();
     return;
   }
 
@@ -550,7 +644,7 @@ async function receiveFile(file) {
     state.foreign = file.bytes;
     show("scan-restart", true);
     warn(
-      `다른 결과의 묶음입니다 (지문 ${result.fingerprint}). 받던 것(${state.assembly.fingerprint})과 섞지 않습니다.`,
+      `다른 결과의 묶음입니다 (지문 ${result.fingerprint}). 받던 것과 섞지 않습니다.`,
     );
     return;
   }
@@ -569,6 +663,7 @@ async function restartWithForeign() {
   show("scan-restart", false);
   state.assembly = createAssembly();
   state.lastWarning = "";
+  state.doneId = null;
   setStatus("");
   render();
   if (bytes) await receiveFile({ bytes });

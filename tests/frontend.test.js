@@ -1025,40 +1025,69 @@ describe("휴대폰으로 보내기 — 화면 코드", () => {
     assert.equal(app.visible("pack-cimbar-nav"), true);
     assert.equal(app.visible("pack-cimbar-only-row"), true);
     assert.equal(app.text("pack-cimbar-index"), "묶음 1 / 3");
-    // 묶음마다 ceil(10 × 1.5) = 15 프레임, 세 묶음 45 프레임을 초당 15장으로.
-    assert.equal(app.text("pack-cimbar-eta"), "한 바퀴 약 3초");
+    // 다 받으면 넘기라고 말한다. 시간은 하나도 놓치지 않을 때의 값이다 (3 × 10 프레임 / 15 fps).
+    assert.match(app.text("pack-cimbar-note"), /휴대폰이 진동하며 '묶음 완료' 를 띄우면 '다음 묶음'/);
+    assert.equal(app.text("pack-cimbar-eta"), "모두 빠르면 약 2초");
+
+    // 자동 넘김을 켜면 말이 바뀐다. 묶음마다 10 × 3 = 30 프레임, 세 묶음 90 프레임.
+    await app.check("pack-cimbar-auto", true);
+    assert.match(app.text("pack-cimbar-note"), /스스로 넘어갑니다/);
+    assert.equal(app.text("pack-cimbar-eta"), "한 바퀴 약 6초");
   });
 
-  it("자동 넘김이 정해진 만큼 보여 준 뒤 다음 묶음으로, 끝에서는 처음으로 돌아간다", async () => {
+  it("자동 넘김을 켜면 정해진 만큼 보여 준 뒤 다음 묶음으로, 끝에서는 처음으로 돌아간다", async () => {
     const app = await boot({ cimbar_open: async () => cimbarPlan(3) });
     await openPhone(app);
+    await app.check("pack-cimbar-auto", true);
     await app.click("pack-cimbar-start");
 
-    await app.frames(14);
-    assert.equal(app.sender.loads.length, 1, "필요한 만큼의 1.5배를 채우기 전에는 머문다");
+    await app.frames(29);
+    assert.equal(app.sender.loads.length, 1, "필요한 만큼의 3배를 채우기 전에는 머문다");
     await app.frames(1);
     assert.equal(app.sender.loads.length, 2);
     assert.equal(app.sender.loads[1].encodeId, 2);
     assert.equal(app.text("pack-cimbar-index"), "묶음 2 / 3");
 
-    await app.frames(15);
-    await app.frames(15);
+    await app.frames(30);
+    await app.frames(30);
     // 다 받을 때까지 도는 것이 기본이다. 폰은 다 받은 묶음을 건너뛴다.
     const back = app.sender.loads.at(-1);
     assert.equal(back.encodeId, 1);
-    assert.equal(back.skip, 15, "첫 묶음은 지난번에 멈춘 자리부터 잇는다");
+    assert.equal(back.skip, 30 % 18, "첫 묶음은 지난번에 멈춘 자리부터 잇는다 (주기 2 × 9 로 접는다)");
     assert.equal(app.text("pack-cimbar-index"), "묶음 1 / 3");
   });
 
-  it("자동 넘김을 끄면 그 묶음에 머문다", async () => {
+  it("기본은 넘기지 않는다 — 폰이 다 받을 때까지 그 묶음에 머문다", async () => {
+    // PC 는 폰이 어디까지 받았는지 모른다. 스스로 넘기면 느린 폰은 덜 받은 채 0% 부터 다시 시작한다.
     const app = await boot({ cimbar_open: async () => cimbarPlan(3) });
     await openPhone(app);
-    await app.check("pack-cimbar-auto", false);
+    assert.equal(app.hook("pack-cimbar-auto").checked, false);
     await app.click("pack-cimbar-start");
-    await app.frames(40);
+    await app.frames(200);
 
     assert.equal(app.sender.loads.length, 1);
-    assert.match(app.text("pack-cimbar-status"), /40번째 프레임/);
+    assert.match(app.text("pack-cimbar-status"), /묶음 1\/3 보내는 중 · 휴대폰이 다 받았다고 알리면 '다음 묶음'/);
+  });
+
+  it("보내는 중에는 ← → 로 넘기고, 시작하면 초점이 '다음 묶음' 으로 간다", async () => {
+    const app = await boot({ cimbar_open: async () => cimbarPlan(3) });
+    await openPhone(app);
+    await app.key(null, "ArrowRight");
+    assert.equal(app.text("pack-cimbar-index"), "묶음 1 / 3", "흘리기 전의 화살표는 이 화면의 것이 아니다");
+
+    await app.click("pack-cimbar-start");
+    const next = app.hook("pack-cimbar-next");
+    assert.equal(next.ownerDocument.activeElement, next, "스페이스·엔터가 '멈추기' 를 누르면 안 된다");
+    await app.key(null, "ArrowRight");
+    assert.equal(app.text("pack-cimbar-index"), "묶음 2 / 3");
+    await app.key(null, "ArrowLeft");
+    await app.key(null, "ArrowLeft");
+    assert.equal(app.text("pack-cimbar-index"), "묶음 3 / 3");
+
+    // 번호를 치는 칸과 속도 목록의 화살표는 그쪽의 것이다.
+    await app.key("pack-cimbar-only", "ArrowRight");
+    await app.key("pack-cimbar-fps", "ArrowRight");
+    assert.equal(app.text("pack-cimbar-index"), "묶음 3 / 3");
   });
 
   it("이전·다음 묶음으로 손으로 넘기고, 끝에서는 반대쪽 끝으로 간다", async () => {
@@ -1087,13 +1116,14 @@ describe("휴대폰으로 보내기 — 화면 코드", () => {
     assert.match(app.text("pack-cimbar-only-note"), /묶음 2, 4~5 만 돌아가며 보냅니다/);
     assert.equal(app.text("pack-cimbar-index"), "묶음 2 / 5 · 남은 묶음 1/3");
     assert.equal(app.visible("pack-cimbar-only-clear"), true);
-    // 세 묶음 × 15 프레임.
-    assert.equal(app.text("pack-cimbar-eta"), "한 바퀴 약 3초");
+    await app.check("pack-cimbar-auto", true);
+    // 세 묶음 × 30 프레임.
+    assert.equal(app.text("pack-cimbar-eta"), "한 바퀴 약 6초");
 
     await app.click("pack-cimbar-start");
-    await app.frames(15);
-    await app.frames(15);
-    await app.frames(15);
+    await app.frames(30);
+    await app.frames(30);
+    await app.frames(30);
     assert.deepEqual(
       app.sender.loads.map((l) => l.encodeId),
       [2, 4, 5, 2],
@@ -1140,18 +1170,18 @@ describe("휴대폰으로 보내기 — 화면 코드", () => {
     assert.equal(app.value("pack-cimbar-only"), "");
     assert.equal(app.text("pack-cimbar-index"), "묶음 2 / 3");
     assert.equal(app.visible("pack-cimbar-only-clear"), false);
-    assert.equal(app.text("pack-cimbar-eta"), "한 바퀴 약 3초");
+    assert.equal(app.text("pack-cimbar-eta"), "모두 빠르면 약 2초");
   });
 
   it("속도를 바꾸면 예상 시간이 따라오고, 흘리는 중이면 바로 먹는다", async () => {
     const app = await boot({ cimbar_open: async () => cimbarPlan(3, { framesNeeded: 400 }) });
     await openPhone(app);
-    // 묶음마다 600 프레임, 세 묶음 1800 프레임 → 초당 15장이면 2분.
-    assert.equal(app.text("pack-cimbar-eta"), "한 바퀴 약 2분");
+    // 묶음마다 400 프레임, 세 묶음 1200 프레임 → 초당 15장이면 80초.
+    assert.equal(app.text("pack-cimbar-eta"), "모두 빠르면 약 1분 20초");
 
     await app.click("pack-cimbar-start");
     await app.select("pack-cimbar-fps", "10");
-    assert.equal(app.text("pack-cimbar-eta"), "한 바퀴 약 3분");
+    assert.equal(app.text("pack-cimbar-eta"), "모두 빠르면 약 2분");
     assert.deepEqual(app.sender.plays, [15, 10]);
   });
 
