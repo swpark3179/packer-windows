@@ -120,6 +120,10 @@ jobs:
       # 양쪽 모두 없으면(최초 릴리스) mobile/package.json 의 version 을 기준으로 삼는다. 그
       # 값은 첫 릴리스의 씨앗일 뿐이고, 한 번 태그가 생긴 뒤로는 태그가 기준이 된다(버전 올림을
       # 저장소에 되커밋하지 않는 것도 release.yml 과 같다).
+      #
+      # 그래서 **스토어에 나간 버전은 반드시 태그로 남아야 한다.** TestFlight 에 올린 버전은 아래
+      # `tag` 잡이, APK 를 낸 버전은 `release` 잡이 남긴다. 하나라도 빠지면 다음 실행이 그 버전을
+      # 모르고 더 낮은 번호를 만든다 (1.0.0 다음에 0.2.1 이 올라간 적이 있다).
       - name: 다음 버전 계산
         id: version
         env:
@@ -157,16 +161,19 @@ jobs:
 
           if [ -n "$highest" ]; then
             current="$highest"
-            previous_tag="mobile-v$highest"
-            source_desc="기존 태그 ($previous_tag)"
+            source_desc="기존 태그 (mobile-v$highest)"
           else
-            previous_tag=""
             current="$(node -p "require('./package.json').version" 2>/dev/null || true)"
             if ! printf '%s' "$current" | grep -qE '^[0-9]+\.[0-9]+\.[0-9]+$'; then
               fail "mobile-v* 태그가 하나도 없고 mobile/package.json 의 version 도 X.Y.Z 형식이 아닙니다: '$current'"
             fi
             source_desc="mobile/package.json ($current)"
           fi
+
+          # 변경 이력은 가장 큰 태그가 아니라 **마지막 GitHub 릴리스**부터 센다. TestFlight 에만 올린
+          # 버전은 태그만 있고 릴리스가 없어서, 거기서부터 세면 그 사이의 변경이 어느 릴리스
+          # 본문에도 실리지 않는다.
+          previous_tag="$(printf '%s\n' "$release_tags" | tr -d '[:blank:]' | grep -E "$semver" | sort -V | tail -1 || true)"
 
           IFS=. read -r major minor patch <<< "$current"
           case "$BUMP" in
@@ -865,18 +872,61 @@ jobs:
             security delete-keychain "$KEYCHAIN" || true
           fi
 
+  # ------------------------------------------------------------------ 버전 태그
+  #
+  # TestFlight 에 올라간 버전을 태그로 남긴다. 다음 실행은 태그만 보고 버전을 정하므로, 남기지 않으면
+  # 이미 나간 버전보다 낮은 번호가 만들어진다. iOS 만 돌린 실행에는 GitHub 릴리스가 없어서 이 잡이
+  # 유일한 기록이다.
+  #
+  # 검증만 한 실행(upload_to_testflight 끔)은 애플에 아무것도 남기지 않으므로 태그도 남기지 않는다.
+  tag:
+    name: 버전 태그
+    needs: [prepare, ios]
+    if: ${{ inputs.upload_to_testflight && needs.ios.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: TestFlight 에 올린 버전을 태그로 남기기
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+        run: |
+          set -euo pipefail
+
+          # 이미 있으면 이 커밋을 가리키는지만 본다. 잡을 다시 돌렸을 때 걸려 넘어지지 않게 한다.
+          if gh api "repos/$GITHUB_REPOSITORY/git/refs" -f ref="refs/tags/$TAG" -f sha="$GITHUB_SHA" --silent; then
+            echo "태그 $TAG 를 $GITHUB_SHA 에 만들었습니다."
+          else
+            existing="$(gh api "repos/$GITHUB_REPOSITORY/commits/tags/$TAG" --jq .sha)" || existing=""
+            if [ "$existing" != "$GITHUB_SHA" ]; then
+              echo "::error::TestFlight 에는 올라갔지만 태그 $TAG 를 남기지 못했습니다 (지금 가리키는 커밋: ${existing:-없음}). 그대로 두면 다음 실행이 더 낮은 버전을 만듭니다. 이 잡만 다시 돌리거나 $GITHUB_SHA 에 태그를 직접 만드세요."
+              exit 1
+            fi
+            echo "태그 $TAG 는 이미 이 커밋을 가리킵니다."
+          fi
+
+          {
+            echo '## 버전 태그'
+            echo ''
+            echo "\`$TAG\` -> \`$GITHUB_SHA\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
   # ------------------------------------------------------------------ 릴리스
   release:
     name: GitHub 릴리스
-    needs: [prepare, android, play, ios]
+    needs: [prepare, android, play, ios, tag]
     # 안드로이드가 성공했을 때만 릴리스를 만든다. iOS 만 돌린 실행에는 붙일 APK 가 없고, 그 실행의
-    # 결과물은 TestFlight 빌드 자체다 — 빈 릴리스를 만들어 태그만 소모하지 않는다.
+    # 결과물은 TestFlight 빌드 자체다 — 버전은 위 `tag` 잡이 태그로 남긴다.
     # 건너뛴 잡의 result 는 'skipped' 라서 `!= 'failure'` 를 통과한다.
     #
-    # Play 업로드가 실패했을 때도 릴리스를 만들지 않는다 — 태그를 소모하지 않고 두면 'Re-run
-    # failed jobs' 로 이 실행을 그대로 이어서 고칠 수 있다 (AAB 는 아티팩트에 남아 있으니 다시
-    # 빌드하지 않는다). 릴리스를 먼저 만들어 버리면 그 길이 막힌다.
-    if: ${{ !cancelled() && needs.android.result == 'success' && needs.play.result != 'failure' && needs.ios.result != 'failure' }}
+    # Play 업로드가 실패했을 때도 릴리스를 만들지 않는다 — 'Re-run failed jobs' 로 이 실행을 그대로
+    # 이어서 고친 뒤 만든다 (AAB 는 아티팩트에 남아 있으니 다시 빌드하지 않는다). 그때 `tag` 잡이 만든
+    # 태그가 이미 있어도 `gh release create` 는 그 태그를 그대로 쓴다.
+    if: ${{ !cancelled() && needs.android.result == 'success' && needs.play.result != 'failure' && needs.ios.result != 'failure' && needs.tag.result != 'failure' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -895,7 +945,7 @@ jobs:
           name: android-apk
           path: artifacts
 
-      # 이전 모바일 태그부터 지금까지의 커밋 중 `mobile/` 를 건드린 것만 싣는다. 데스크톱 커밋이
+      # 이전 모바일 릴리스부터 지금까지의 커밋 중 `mobile/` 를 건드린 것만 싣는다. 데스크톱 커밋이
       # 훨씬 많아서, 걸러 내지 않으면 앱과 무관한 목록이 릴리스 본문을 덮는다.
       - name: 변경 이력 작성
         id: notes

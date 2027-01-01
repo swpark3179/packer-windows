@@ -22,6 +22,7 @@
 | `android` | ubuntu | `npm run add:android` → Gradle `assembleRelease bundleRelease` → APK 는 `zipalign`+`apksigner`, AAB 는 `jarsigner` 로 서명 |
 | `play` | ubuntu | `android` 의 AAB 아티팩트를 받아 `scripts/upload-to-play.mjs` 로 Play 트랙에 올린다 |
 | `ios` | macos-26 | iOS 26 SDK 이상을 담은 Xcode 를 고른 뒤 → `npm run add:ios` → `pod install` → `xcodebuild archive` → IPA → `altool` 로 TestFlight |
+| `tag` | ubuntu | TestFlight 에 올린 버전을 `mobile-vX.Y.Z` 태그로 남긴다 (검증만 한 실행은 건너뛴다) |
 | `release` | ubuntu | 변경 이력을 만들고 `gh release create` 로 릴리스에 APK 를 붙인다 |
 
 `android/` 와 `ios/` 는 저장소에 없는 **생성물**이라 매 실행마다 새로 만든다. 그래서
@@ -44,9 +45,12 @@
 | `upload_to_testflight` | 끄면 `altool --validate-app` 까지만 한다 (아래 '처음 실행하기' 참고) |
 
 **`platforms: ios` 만 돌린 실행은 GitHub 릴리스를 만들지 않는다.** 붙일 APK 가 없고, 그 실행의
-결과물은 TestFlight 빌드 자체다. 태그도 만들지 않으니 다음 실행이 같은 버전을 다시 계산한다.
-Play 업로드가 실패했을 때도 같은 이유로 릴리스를 만들지 않는다 — 태그를 아껴 두어야 같은
-실행을 이어서 고칠 수 있다.
+결과물은 TestFlight 빌드 자체다. 대신 **버전 태그는 남긴다** — 다음 실행이 태그를 보고 버전을
+정하므로, 남기지 않으면 이미 올라간 것보다 낮은 번호가 만들어진다. `upload_to_testflight` 를 끄고
+검증만 한 실행은 태그도 남기지 않아서, 다음 실행이 같은 버전을 다시 계산한다.
+
+Play 업로드가 실패했을 때도 릴리스를 만들지 않는다. `Re-run failed jobs` 로 같은 실행을 이어서 고치면
+같은 버전으로 마저 올라가고 그때 릴리스가 만들어진다.
 
 **AAB 와 IPA 는 릴리스에 붙이지 않는다.** AAB 는 그 자체로 설치되는 파일이 아니고(Play 가 이걸로
 기기별 APK 를 만들어 준다), IPA 는 TestFlight·ad-hoc 밖에서는 설치할 수 없다 — 받는 사람만
@@ -396,6 +400,8 @@ TestFlight **내부 테스터**(팀 구성원)는 처리가 끝나면 바로 받
 | `No suitable application records were found` | App Store Connect 에 앱을 아직 등록하지 않았다 (3-2 의 2번) |
 | `Authentication credentials are missing or invalid` | `APPSTORE_KEY_ID` 와 `.p8` 파일이 서로 다른 키다. 또는 API 키의 권한이 App Manager 보다 낮다 |
 | `an attribute with a value that has already been used` | 빌드 번호가 중복이다. 아래 '빌드 번호' 를 본다 |
+| 새 빌드의 **버전이 이미 올라간 것보다 낮다** (예: 1.0.0 다음에 0.2.1) | 앞 버전의 `mobile-v*` 태그가 없다. 실행 요약의 '기준 버전' 이 무엇인지 보고, 빠진 태그를 그 버전을 빌드한 커밋에 만든 뒤 다시 실행한다 (7절) |
+| `TestFlight 에는 올라갔지만 태그 … 를 남기지 못했습니다` | `tag` 잡만 다시 돌린다. 그래도 안 되면 오류에 적힌 커밋에 태그를 직접 만든다 — 그대로 두면 바로 위 줄의 일이 생긴다 |
 | `SDK version issue. This app was built with the iOS 18.5 SDK. All iOS and iPadOS apps must be built with the iOS 26 SDK or later` (409) | 낡은 Xcode 로 빌드됐다. **러너 이미지를 못박아도 Xcode 판본은 못박히지 않는다** — 이미지에는 Xcode 가 여러 벌 들어 있고 기본 선택본이 가장 새 판본이 아닐 수 있다(macos-15 의 기본값은 Xcode 26.x 를 담고도 16.4 였다). 워크플로의 `Xcode 고르기` 스텝이 iOS SDK 가 `MIN_IOS_SDK_MAJOR` 이상인 가장 새 Xcode 를 골라 이 상황을 막는다. 이 오류가 다시 났다면 Apple 이 요구 판본을 올린 것이니 워크플로 env 의 `MIN_IOS_SDK_MAJOR` 를 올린다 |
 | `iOS 26 SDK 이상을 담은 Xcode 를 러너에서 찾지 못했습니다` | 위 스텝이 **빌드를 시작하기 전에** 막아 세운 것이다 (업로드에서 30분 뒤에 죽는 것보다 낫다). 러너 이미지에 그만한 Xcode 가 없다는 뜻이니 `runs-on` 을 더 새 macOS 이미지로 올린다. 어떤 Xcode 가 있는지는 그 스텝 로그가 판본별 SDK 와 함께 찍어 둔다 |
 | `pod install` 이 podspec 을 못 찾는다 | `mobile/ios/App` 에서 `pod install --repo-update` 를 직접 돌려 본다. 그래도 안 되면 플러그인 버전이 CocoaPods 트렁크에 아직 없는지 확인한다 |
@@ -406,6 +412,15 @@ TestFlight **내부 테스터**(팀 구성원)는 처리가 끝나면 바로 받
 `mobile/package.json` 의 `version` 을 씨앗으로 쓰고, 그 뒤로는 태그가 기준이다. 버전 올림을
 저장소에 되커밋하지 않으므로 `mobile/package.json` 의 값은 그대로 남는다(데스크톱 워크플로와
 같은 방식이다).
+
+다음 버전은 **가장 큰 태그에서 `bump` 로 고른 자리를 올린 것**이다. 1.0.0 다음에 1.1.0 을 내려면
+`minor`, 1.0.1 을 내려면 `patch` 를 고른다. 실행 요약의 '버전' 표에 기준 버전과 새 버전이 나온다.
+
+태그가 빠졌으면 그 버전을 빌드한 커밋(Actions 실행 화면에 나온다)에 직접 만든다:
+
+```bash
+git tag mobile-v1.0.0 <커밋> && git push origin mobile-v1.0.0
+```
 
 **빌드 번호**(iOS `CFBundleVersion`, 안드로이드 `versionCode`)는 `github.run_number` 다. 항상
 단조 증가하므로 같은 버전을 다시 빌드해 올려도 App Store Connect 와 Play 가 중복으로 거부하지
