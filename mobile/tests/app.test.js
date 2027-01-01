@@ -316,13 +316,13 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
     assert.equal(app.el("scan-list").hidden, true, "묶음 수를 모르면 칩이 없다");
   });
 
-  it("뒤 카메라를 1080p 로 바란다", async () => {
+  it("뒤 카메라를 4K 로 바란다", async () => {
     // 화면 코드는 타일이 촘촘해서 해상도가 곧 인식률이다.
     const app = await boot();
     const { video } = app.camera.constraints;
     assert.deepEqual(video.facingMode, { ideal: "environment" });
-    assert.deepEqual(video.width, { ideal: 1920 });
-    assert.deepEqual(video.height, { ideal: 1080 });
+    assert.deepEqual(video.width, { ideal: 3840 });
+    assert.deepEqual(video.height, { ideal: 2160 });
   });
 
   it("권한을 아직 안 받았으면 물어보기 전에 설명을 먼저 보여 준다", async () => {
@@ -588,6 +588,39 @@ describe("앱 배선", { skip: JSDOM ? false : "jsdom 이 없습니다 — npm i
       clearInterval(bump);
     }
     await app.until(() => reticle() === "none", 6000);
+  });
+
+  it("초당 받은 양을 말하고, '자세히' 에서 어디가 막혔는지 보여 준다", async () => {
+    const app = await boot();
+    const click = () => app.el("scan-diag-toggle").dispatchEvent(new globalThis.window.MouseEvent("click", { bubbles: true }));
+    await app.progress({
+      current: 1,
+      workers: 2,
+      input: { format: "NV12", width: 2160, height: 2160, source: { width: 3840, height: 2160 } },
+      partials: [{ id: 1, encodeId: SEGMENTS[0].encodeId, size: 396, progress: 0.1 }],
+    });
+    assert.equal(app.el("scan-diag").hidden, true);
+    click();
+    assert.equal(app.el("scan-diag").hidden, false);
+    assert.equal(app.el("scan-diag-toggle").getAttribute("aria-expanded"), "true");
+
+    const bump = setInterval(() => {
+      const { stats } = app.decoder();
+      const add = { frames: 3, dropped: 1, scanned: 4, found: 3, hits: 2, read: 24, gained: 10, scanMs: 200, fresh: 24 };
+      for (const [key, n] of Object.entries(add)) stats[key] = (stats[key] || 0) + n;
+    }, 100);
+    try {
+      // 0.1초에 블록 10개(619 B) — 초당 약 60 KB.
+      await app.until(() => /초당 [4-7]\d KB$/.test(app.el("scan-bar-label").textContent), 4000);
+      const text = app.el("scan-diag").textContent;
+      assert.match(text, /^카메라 3840×2160 → 2160 NV12 · 초당 \d+장$/m);
+      assert.match(text, /^해독 50ms × 2 · 버림 25%$/m);
+      assert.match(text, /^조각 50% 읽음 · 못 읽음 25% · 못 찾음 25%$/m);
+    } finally {
+      clearInterval(bump);
+    }
+    click();
+    assert.equal(app.el("scan-diag").hidden, true);
   });
 
   it("진행이 서면 왜 서 있는지 가려서 말한다", async () => {

@@ -11,8 +11,22 @@
 
 import { CHUNK_BYTES, FRAME_CHUNKS, createChunkStore, createSlotGuard, joinChunks, splitById } from "./cimbar-meta.js";
 
-/** 한꺼번에 워커들에 맡겨 둘 수 있는 프레임 수. 넘으면 새 프레임을 버린다 (밀리면 낡은 프레임만 쌓인다). */
-export const MAX_IN_FLIGHT = 12;
+/**
+ * 워커 하나에 맡겨 둘 수 있는 프레임 수 — 푸는 중인 것 하나와 대기 하나. 더 쌓아 봐야 낡은 프레임이고,
+ * 4K 프레임은 한 장이 7 MB 라 쌓이면 iOS 가 앱을 죽인다.
+ */
+export const PER_WORKER = 2;
+
+/**
+ * 워커에 넘길 수 있는 그림의 한 변(px). WASM 힙이 128 MiB 로 고정이고 libcimbar 가 프레임을 여러 벌
+ * 복사하므로, 넘으면 워커가 죽는다 (`Aborted(OOM)`). NV12/I420 은 픽셀당 1.5 B, RGBA 는 4 B 다.
+ */
+export const MAX_SIDE_YUV = 2160;
+export const MAX_SIDE_RGBA = 1440;
+/** 그래도 워커가 거듭 죽으면 여기까지 줄인다. */
+export const SAFE_SIDE = 1080;
+/** 한 번도 풀지 못한 채 워커가 이만큼 거듭 죽으면 더 띄우지 않는다 — 고칠 수 없는 기기다. */
+const MAX_DEATHS = 8;
 
 /**
  * 스캔 워커를 몇 개 띄울지. 워커마다 WASM 힙(128 MiB)을 하나씩 가지므로 많을수록 좋지 않다.
@@ -37,17 +51,30 @@ export function createCimbarDecoder(opts) {
   const onProgress = opts.onProgress || (() => {});
   const onEvent = opts.onEvent || (() => {});
   const count = opts.scanWorkers || 3;
-  const maxInFlight = opts.maxInFlight || MAX_IN_FLIGHT;
+  const perWorker = opts.perWorker || PER_WORKER;
 
   const guard = createSlotGuard();
   /// 받다 만 묶음의 청크. 조립기를 비워도 남는다.
   const store = createChunkStore();
   /// 지금 조립기가 청크를 다 가지고 있는 파일. 여기 없으면 보관분부터 되먹여야 한다.
   const fed = new Set();
+  /// 스캔 워커들. `{ worker, live, busy }` — busy 는 맡겨 두고 아직 답을 못 받은 프레임 수.
   const scanners = [];
-  let next = 0;
-  let inFlight = 0;
+  /// 마지막으로 제대로 푼 뒤로 죽은 워커 수.
+  let deaths = 0;
+  /// 지금까지 죽은 워커 수. 사이사이 잘 풀더라도 자꾸 죽으면 그림이 버거운 것이다.
+  let buried = 0;
+  let sideLimit = Infinity;
   let frames = 0;
+  /// 워커가 모두 바빠 버린 프레임.
+  let dropped = 0;
+  /// 청크를 하나라도 건진 프레임과, 스캔에 든 시간의 합.
+  let hits = 0;
+  let scanMs = 0;
+  /// 처음 보는 블록의 수. 속도는 이것으로만 잰다 — 같은 프레임을 두 번 읽어도 진행은 한 번이다.
+  let gained = 0;
+  /// 마지막으로 맡긴 그림의 크기와 형식.
+  let input = null;
   let decoded = 0;
   /// 코드를 찾은 프레임 (읽었든 못 읽었든). 0 이면 카메라가 화면 코드를 못 보고 있다.
   let found = 0;
@@ -94,7 +121,13 @@ export function createCimbarDecoder(opts) {
       stale,
       staleEncodeId,
       current,
-      inFlight,
+      dropped,
+      hits,
+      scanMs,
+      gained,
+      workers: scanners.length,
+      input,
+      inFlight: scanners.reduce((n, s) => n + s.busy, 0),
       partials: store.partials(),
     };
   }
@@ -147,12 +180,64 @@ export function createCimbarDecoder(opts) {
     return startSink();
   }
 
+  function spawn(slot) {
+    const worker = makeScanWorker();
+    slot.worker = worker;
+    slot.live = false;
+    slot.busy = 0;
+    worker.addEventListener("message", (event) => {
+      const data = event.data || {};
+      if (slot.worker !== worker || data.type === "ready") return;
+      slot.busy = Math.max(0, slot.busy - 1);
+      onScan(data);
+      if (data.fatal) bury(slot, data.detail);
+    });
+    worker.addEventListener("error", (event) => {
+      // 뜨지도 못한 워커는 ready 가 말한다. 돌던 워커만 다시 띄운다.
+      if (slot.worker === worker && slot.live) bury(slot, event?.message);
+    });
+    return readyOf(worker).then(() => {
+      if (slot.worker === worker) slot.live = true;
+    });
+  }
+
+  /**
+   * 죽은 워커를 치우고 새로 띄운다. WASM 은 한 번 죽으면 되살아나지 않는다 — 그대로 두면 그 워커에
+   * 맡긴 프레임이 전부 조용히 사라져, 이유도 모른 채 느려지기만 한다.
+   */
+  function bury(slot, detail) {
+    if (closed) return;
+    slot.worker.terminate();
+    slot.live = false;
+    slot.busy = 0;
+    deaths += 1;
+    buried += 1;
+    if (deaths >= 2 || buried >= 4) sideLimit = SAFE_SIDE;
+    if (deaths >= MAX_DEATHS) {
+      onEvent("error", { where: "scan", error: detail || "화면 코드를 푸는 워커가 거듭 멈춥니다" });
+      return;
+    }
+    spawn(slot).catch((err) => onEvent("error", { where: "scan", error: String(err) }));
+  }
+
+  /// 가장 한가한 워커. 모두 꽉 찼으면 null.
+  function idlest() {
+    let best = null;
+    for (const slot of scanners) {
+      if (slot.live && slot.busy < perWorker && (!best || slot.busy < best.busy)) best = slot;
+    }
+    return best;
+  }
+
   function onScan(data) {
-    inFlight = Math.max(0, inFlight - 1);
     if (closed) return;
     scanned += 1;
+    scanMs += data.ms || 0;
+    // 풀었든 못 찾았든 끝까지 돌았으면 이 크기는 감당한다는 뜻이다.
+    if (data.none !== "error") deaths = 0;
     if (data.chunks || data.none === "nodata") found += 1;
     if (!data.chunks) return;
+    hits += 1;
     read += Math.floor(data.chunks.length / CHUNK_BYTES);
     for (const { header, headers, chunks } of splitById(data.chunks).values()) {
       const verdict = guard.admit(header, chunks.length);
@@ -175,7 +260,9 @@ export function createCimbarDecoder(opts) {
         }
         fed.add(header.id);
       }
-      headers.forEach((h, i) => store.add(h, chunks[i]));
+      headers.forEach((h, i) => {
+        if (store.add(h, chunks[i])) gained += 1;
+      });
       postSink(joinChunks(chunks));
     }
     report();
@@ -184,13 +271,9 @@ export function createCimbarDecoder(opts) {
   const ready = Promise.all([
     startSink(),
     ...Array.from({ length: count }, () => {
-      const w = makeScanWorker();
-      scanners.push(w);
-      w.addEventListener("message", (event) => {
-        const data = event.data || {};
-        if (data.type !== "ready") onScan(data);
-      });
-      return readyOf(w);
+      const slot = { worker: null, live: false, busy: 0 };
+      scanners.push(slot);
+      return spawn(slot);
     }),
   ]);
 
@@ -206,17 +289,31 @@ export function createCimbarDecoder(opts) {
   return {
     ready,
 
+    /** 그림의 한 변을 여기까지 줄여 달라 (px). 워커가 거듭 죽으면 작아진다. */
+    sideLimit: () => sideLimit,
+
     /**
-     * 프레임 하나를 맡긴다. 워커가 밀려 있으면 false — 그 프레임은 버린 것이다.
-     * @param {{pixels: Uint8Array, format: string, width: number, height: number}} frame
+     * 지금 프레임을 받을 수 있는지. 없으면 버린 프레임으로 센다 — 프레임 하나를 뜨는 데 몇 ms 가
+     * 드므로, 버릴 것이면 뜨기 전에 안다.
      */
-    push(frame) {
-      if (closed || !live || inFlight >= maxInFlight) return false;
-      const w = scanners[next];
-      next = (next + 1) % scanners.length;
-      inFlight += 1;
+    wants() {
+      if (closed || !live) return false;
+      if (idlest()) return true;
+      dropped += 1;
+      return false;
+    },
+
+    /**
+     * 프레임 하나를 가장 한가한 워커에 맡긴다. 모두 밀려 있으면 false — 그 프레임은 버린 것이다.
+     * @param {{pixels: Uint8Array, format: string, width: number, height: number, source?: object}} frame
+     */
+    push({ pixels, format, width, height, source = null }) {
+      const slot = closed || !live ? null : idlest();
+      if (!slot) return false;
+      slot.busy += 1;
       frames += 1;
-      w.postMessage({ id: frames, ...frame }, [frame.pixels.buffer]);
+      input = { format, width, height, source };
+      slot.worker.postMessage({ id: frames, pixels, format, width, height }, [pixels.buffer]);
       return true;
     },
 
@@ -241,7 +338,7 @@ export function createCimbarDecoder(opts) {
 
     close() {
       closed = true;
-      for (const w of scanners) w.terminate();
+      for (const { worker } of scanners) worker.terminate();
       if (sink) sink.terminate();
       sink = null;
     },
@@ -249,10 +346,32 @@ export function createCimbarDecoder(opts) {
 }
 
 /**
- * <video> 의 프레임을 떠서 decoder 에 넣는다.
+ * 그림 한가운데의 정사각형. 폰 화면의 조준 네모가 이 안에 있다. 나머지는 책상과 벽이라 넘겨 봐야 푸는
+ * 시간만 는다. NV12/I420 은 색을 2×2 픽셀마다 하나씩 들고 있어 자리와 크기가 짝수여야 한다.
+ */
+export function centerSquare(width, height) {
+  const side = Math.min(width, height) & ~1;
+  return { x: ((width - side) >> 1) & ~1, y: ((height - side) >> 1) & ~1, side };
+}
+
+/** 정사각형 YUV 그림이 메모리에 놓이는 모양. 줄 끝에 군더더기가 없어야 libcimbar 가 읽는다. */
+function yuvLayout(format, side) {
+  const luma = side * side;
+  return format === "NV12"
+    ? [{ offset: 0, stride: side }, { offset: luma, stride: side }]
+    : [
+        { offset: 0, stride: side },
+        { offset: luma, stride: side / 2 },
+        { offset: luma + luma / 4, stride: side / 2 },
+      ];
+}
+
+/**
+ * <video> 의 프레임을 떠서 decoder 에 넣는다. 한가운데 정사각형만 뜬다.
  *
- * 1순위는 `VideoFrame` 을 NV12/I420 그대로 복사하는 길이다 (RGBA 로 바꾸는 비용이 없다). 그게
- * 안 되면 캔버스에 그려 RGBA 로 뜬다. 프레임 박자는 `requestVideoFrameCallback` (없으면 rAF).
+ * 1순위는 `VideoFrame` 을 NV12/I420 그대로 복사하는 길이다 (RGBA 로 바꾸는 비용이 없고, 4K 도 WASM
+ * 힙에 들어간다). 그게 안 되거나 그림이 너무 크면 캔버스에 줄여 그려 RGBA 로 뜬다. 프레임 박자는
+ * `requestVideoFrameCallback` (없으면 rAF).
  *
  * @returns {() => void} 멈추는 함수
  */
@@ -268,16 +387,31 @@ export function startFramePump(video, decoder, { onFrame } = {}) {
     if (typeof video.requestVideoFrameCallback === "function") handle = video.requestVideoFrameCallback(tick);
     else handle = requestAnimationFrame(tick);
   };
+  const limit = (most) => Math.min(most, decoder.sideLimit?.() ?? Infinity);
 
+  /// 너무 커서 줄여야 하면 null — 줄이는 것은 캔버스가 한다.
   async function grabVideoFrame() {
     const vf = new VideoFrame(video, { timestamp: performance.now() * 1000 });
     try {
+      // 크기는 **복사하는 바이트의 것**이어야 한다. displayWidth/Height 는 기기를 돌린 뒤의 값일 수
+      // 있어 가로세로가 바뀐 채로 오기도 한다. 코드는 어느 쪽으로 누워 있어도 읽힌다.
+      const seen = vf.visibleRect ?? { x: 0, y: 0, width: vf.codedWidth, height: vf.codedHeight };
+      const { x, y, side } = centerSquare(seen.width, seen.height);
       const native = vf.format === "NV12" || vf.format === "I420";
-      const params = native ? {} : { format: "RGBA" };
-      const size = vf.allocationSize(params);
-      const pixels = new Uint8Array(size);
+      if (side === 0 || side > limit(native ? MAX_SIDE_YUV : MAX_SIDE_RGBA)) return null;
+      const rect = { x: (seen.x + x) & ~1, y: (seen.y + y) & ~1, width: side, height: side };
+      const params = native ? { rect, layout: yuvLayout(vf.format, side) } : { rect, format: "RGBA" };
+      const want = native ? (side * side * 3) / 2 : side * side * 4;
+      if (vf.allocationSize(params) !== want) throw new Error("프레임의 모양이 다릅니다");
+      const pixels = new Uint8Array(want);
       await vf.copyTo(pixels, params);
-      return { pixels, format: native ? vf.format : "RGBA", width: vf.displayWidth, height: vf.displayHeight };
+      return {
+        pixels,
+        format: native ? vf.format : "RGBA",
+        width: side,
+        height: side,
+        source: { width: seen.width, height: seen.height },
+      };
     } finally {
       vf.close();
     }
@@ -287,22 +421,28 @@ export function startFramePump(video, decoder, { onFrame } = {}) {
     const width = video.videoWidth;
     const height = video.videoHeight;
     if (!width || !height) return null;
+    const { x, y, side } = centerSquare(width, height);
+    const out = Math.min(side, limit(MAX_SIDE_RGBA));
     if (!canvas) {
       canvas = document.createElement("canvas");
       ctx = canvas.getContext("2d", { willReadFrequently: true });
     }
-    if (canvas.width !== width || canvas.height !== height) {
-      canvas.width = width;
-      canvas.height = height;
+    if (canvas.width !== out) {
+      canvas.width = out;
+      canvas.height = out;
     }
-    ctx.drawImage(video, 0, 0, width, height);
-    const image = ctx.getImageData(0, 0, width, height);
-    return { pixels: new Uint8Array(image.data.buffer), format: "RGBA", width, height };
+    ctx.drawImage(video, x, y, side, side, 0, 0, out, out);
+    const image = ctx.getImageData(0, 0, out, out);
+    return { pixels: new Uint8Array(image.data.buffer), format: "RGBA", width: out, height: out, source: { width, height } };
   }
 
   async function tick() {
     if (stopped) return;
     try {
+      if (decoder.wants && !decoder.wants()) {
+        onFrame?.(false);
+        return;
+      }
       let frame = null;
       if (useVideoFrame) {
         try {
@@ -314,7 +454,7 @@ export function startFramePump(video, decoder, { onFrame } = {}) {
       if (!frame) frame = grabCanvas();
       if (frame && !stopped) {
         const taken = decoder.push(frame);
-        if (onFrame) onFrame(taken);
+        onFrame?.(taken);
       }
     } finally {
       schedule();

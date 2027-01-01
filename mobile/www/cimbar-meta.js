@@ -156,15 +156,17 @@ export function createChunkStore({ maxBytes = MAX_STORE_BYTES } = {}) {
   }
 
   return {
+    /** 청크 하나를 넣는다. 처음 보는 블록이면 true — 이것만이 진짜 진행이다. */
     add(header, chunk) {
       const file = files.get(header.id) ?? { header, blocks: new Map() };
       files.delete(header.id);
       files.set(header.id, file);
-      if (file.blocks.has(header.blockId)) return;
+      if (file.blocks.has(header.blockId)) return false;
       // 프레임 버퍼의 일부를 붙잡으면 버퍼 전체가 남는다. 떼어 둔다.
       file.blocks.set(header.blockId, chunk.slice());
       bytes += CHUNK_BYTES;
       while (bytes > maxBytes && files.size > 1) drop(files.keys().next().value);
+      return true;
     },
 
     /** 이 파일의 청크 전부. */

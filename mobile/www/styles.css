@@ -374,6 +374,7 @@ code {
 .scan-head,
 .status,
 .scan-bar,
+.diag,
 .chips {
   background: rgba(10, 12, 17, 0.72);
   border-radius: 12px;
@@ -479,6 +480,24 @@ code {
 
 .reticle[data-aim="weak"] {
   --aim: var(--warn);
+}
+
+/* 칩 자리에 서므로 낮게 둔다 — 커지면 작은 폰에서 조준 네모를 가린다. */
+.diag {
+  margin: 0;
+  padding: 5px 12px;
+  font-size: 11px;
+  line-height: 1.35;
+  color: var(--muted);
+  white-space: pre-line;
+}
+
+@media (max-height: 700px) {
+  .diag {
+    padding: 2px 12px;
+    font-size: 10px;
+    line-height: 1.25;
+  }
 }
 
 /* 두 줄 자리를 늘 비워 둔다. */

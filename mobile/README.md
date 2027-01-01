@@ -38,7 +38,7 @@ PC 가 그리는 데 쓰는 것과 같은 wasm 파일이다. 카메라는 네이
 막지 않는다:
 
 ```
-카메라 → <video> → 프레임 펌프 (cimbar-recv.js; VideoFrame 이면 NV12/I420 그대로, 아니면 canvas RGBA)
+카메라 → <video> → 프레임 펌프 (cimbar-recv.js; 가운데 정사각형만. VideoFrame 이면 NV12/I420 그대로, 아니면 canvas RGBA)
        → 스캔 워커 N개 (cimbar-scan-worker.js — 코드를 찾아 fountain 청크로)
        → 조립 워커 1개 (cimbar-sink-worker.js — 청크를 모아 파일 하나로)
        → segments.js (PKC1 묶음을 검증해 컨테이너로)
@@ -46,6 +46,11 @@ PC 가 그리는 데 쓰는 것과 같은 wasm 파일이다. 카메라는 네이
 
 스캔 워커는 코어 수에 맞춰 2~4개, iOS 에서는 2개다(`scanWorkerCount`). 워커마다 WASM 힙(128 MiB
 고정)을 하나씩 들기 때문에, 메모리가 빠듯한 iOS 에서 늘리지 않는다.
+
+프레임은 **쉬는 워커**에 주고 대기는 워커당 한 장까지다. 모두 바쁘면 그 프레임은 뜨지도 않고 버린다 —
+다음 프레임이 대신하고, 쌓아 두면 4K 에서 메모리가 위험하다. 큰 프레임은 WASM 힙을 넘겨 워커를
+`Aborted(OOM)` 으로 죽이는데, 죽은 워커는 그 뒤로 모든 프레임에 실패한다. 그래서 RGBA 는 한 변
+1440px, NV12/I420 은 2160px 로 묶어 두고, 그래도 죽으면 새로 띄우며, 거듭 죽으면 1080px 로 낮춘다.
 
 Capacitor 는 웹뷰의 카메라 요청을 플랫폼 권한으로 옮겨 준다 — 안드로이드는
 `BridgeWebChromeClient.onPermissionRequest` 가 CAMERA 런타임 권한을 물은 뒤 허용하고, iOS 는
@@ -133,24 +138,38 @@ cd ios/App && pod install     # Pods 가 Podfile 과 어긋났을 때만
 
 ## 잘 안 읽힐 때
 
-화면 코드는 QR 보다 훨씬 너그럽다 — 축소·흐림에 강하고(E2E 가 700px 로 줄이고 프레임 30% 를
-버려도 풀린다), 놓친 프레임은 다음 프레임이 대신한다. 그래도 안 들어오면 화면의 안내가 무엇이
+놓친 프레임은 다음 프레임이 대신하므로 언젠가는 들어온다. 문제는 속도다 — 조금만 흐려도 프레임의
+대부분이 버려진다([측정값](../README.md#코드의-크기--속도는-여기서-갈린다)). 화면의 안내가 무엇이
 문제인지 먼저 말해 준다 (아래 [받는 중의 안내](#받는-중의-안내)). 그다음 이 순서로:
 
 1. **코드가 네모 안에 꽉 차게.** 화면 가운데 네모가 카메라가 보는 자리다. 코드의 네 귀가 네모
    가장자리 가까이 오게 거리를 맞춘다. 화면 끝에 코드가 걸치면 찾지 못한다. **네모가 초록
    실선이면 잘 읽히는 자세다** — 노란 점선이면 드문드문 읽히는 것이니 거리와 각도를 조금씩 고쳐
    초록이 되는 자리를 찾는다. 이 차이가 남은 시간을 몇 배로 가른다.
-2. **PC 에서 '전체 화면' 을 누른다.** 코드가 클수록 칸 하나를 더 많은 카메라 픽셀로 본다.
+2. **PC 는 전체 화면으로 둔다.** 창이 작으면 PC 가 저절로 키운다. 창 안의 작은 코드는 무늬가
+   뭉개져 있어서 폰을 아무리 가까이 대도 잘 읽히지 않는다.
 3. **흔들리지 않게.** 팔꿈치를 책상에 대거나 폰을 무언가에 기대 둔다. 프레임 하나를 읽는 동안
    흔들리면 그 프레임은 버려진다.
-4. **모니터 밝기를 올리고 반사를 피한다.** 화면과 평행하게, 20~30cm 정도.
+4. **모니터 밝기를 올리고 반사를 피한다.** 화면과 평행하게 든다. 거리는
+   네모에 맞추면 저절로 정해진다 — 전체 화면이면 창 안의 작은 코드보다 멀리 떨어져야 맞다.
 5. **확대(줌)는 쓰지 않는다.** 대부분의 폰에서 디지털 크롭이라 오히려 정보가 줄어든다.
 6. **PC 의 속도를 내린다.** 폰이 초당 푸는 프레임 수보다 빨리 흘리면 나머지는 그냥 지나간다.
    15 fps 가 기본이고 오래된 폰이면 10 으로 내린다.
 
-앱은 **1080p** 를 청한다(`www/bridge.js` 의 `CAMERA_CONSTRAINTS`, 후면 카메라). 카메라가 그보다
-낮으면 줄 수 있는 만큼 받는다.
+앱은 **4K · 30fps** 를 청한다(`www/bridge.js` 의 `CAMERA_CONSTRAINTS`, 후면 카메라). 카메라가 그보다
+낮으면 줄 수 있는 만큼 받는다. 지원하는 기기에서는 연속 초점도 켠다.
+
+### 느릴 때 — '자세히'
+
+받는 중에는 진행 줄 끝에 **초당 몇 KB** 가 들어오는지 적는다(이미 가진 블록은 빼고). 기대보다 느리면
+'자세히' 를 눌러 최근 5초의 숫자를 본다. 가장 큰 숫자가 막힌 곳이다:
+
+| 보이는 것 | 뜻 | 할 일 |
+| --- | --- | --- |
+| `카메라 1920×1080 → …` | 카메라가 4K 를 주지 않는다 | 코드를 더 꽉 차게. 흐림에 약하다 |
+| `버림` 이 크다 | 워커가 카메라를 따라가지 못한다 | PC 의 속도를 내린다. 해독 ms 를 적어 둔다 |
+| `못 찾음` 이 크다 | 코드의 네 귀가 안 보인다 | 네모 안에 네 귀가 다 들어오게 |
+| `못 읽음` 이 크다 | 찾았지만 흐리거나, 두 프레임이 겹쳐 찍혔다 | 초점과 흔들림, 안 되면 PC 의 속도를 내린다 |
 
 ## 묶음 모으기
 
@@ -406,7 +425,7 @@ cimbar 자체의 형식(프레임, fountain 청크)은 우리가 정하지 않�
 | --- | --- |
 | 뼈대 | `app` (`data-state=idle\|denied\|scanning\|complete\|unsupported`) |
 | 준비 | `intro` `perm-note` `scan-start` `scan-error` |
-| 스캔 | `scan-overlay` `scan-video` (카메라 미리보기 `<video>`) `scan-progress` `scan-total` `scan-list` `scan-bar` `scan-bar-fill` `scan-bar-label` `scan-bar-note` `reticle` (`data-aim=none\|weak\|good`) `chip-template` (안에 `[data-field=index]`, `data-got=true\|false`, `data-active`, 받아 둔 만큼 `--part`) `scan-status` (`data-tone=warn\|bad\|done`) `scan-restart` `scan-stop` |
+| 스캔 | `scan-overlay` `scan-video` (카메라 미리보기 `<video>`) `scan-progress` `scan-total` `scan-list` `scan-bar` `scan-bar-fill` `scan-bar-label` `scan-bar-note` `reticle` (`data-aim=none\|weak\|good`) `chip-template` (안에 `[data-field=index]`, `data-got=true\|false`, `data-active`, 받아 둔 만큼 `--part`) `scan-status` (`data-tone=warn\|bad\|done`) `scan-diag` `scan-diag-toggle` `scan-restart` `scan-stop` |
 | 결과 | `result` `result-summary` `result-note` `save-name` `save-hint` `scan-share` `scan-save` `scan-reset` |
 | 풀어서 저장 | `unpack-option` (쓸 수 없는 기기에서는 감춘다) `unpack-toggle` `unpack-fields` `unpack-key` `unpack-dir` `unpack-hint` |
 | 진행 막대 | `export-progress` `export-progress-fill` `export-progress-label` |
@@ -439,7 +458,8 @@ npm test
 - `tests/segments.test.js` — 묶음 검증과 모으기. **의존성이 없어서 `npm install` 없이도 돌아간다.**
   Rust 가 만든 골든 픽스처를 뒤섞은 순서로 넣어 원본이 그대로 나오는지, 깨진 묶음·다른 결과·숫자가
   안 맞는 봉투를 각각 다른 이유로 거절하는지 본다.
-- `tests/cimbar.test.js` — 청크 머리말 해석, 슬롯 가드, 가짜 워커로 돌리는 디코더, 벤더링한 wasm 의
+- `tests/cimbar.test.js` — 청크 머리말 해석, 슬롯 가드, 가짜 워커로 돌리는 디코더(쉬는 워커에
+  나눠 주기, 죽은 워커 바꾸기), 프레임 펌프의 가운데 자르기, 벤더링한 wasm 의
   해시와 라이선스. **의존성 없이 돌아간다.** 실제 wasm 은 돌리지 않는다 — 그건 E2E 가 한다.
 - `tests/export.test.js` — 파일 이름 정리와 나눠 쓰기. **의존성 없이 돌아간다.** 진행 막대가
   작은 결과에서 뜨지 않는다는 **가드 테스트**가 여기 있다.
@@ -488,7 +508,8 @@ npm test
    본다.
 6. **다른 결과.** 받는 도중 PC 에서 다른 파일을 묶어 비춘다 — 섞지 않는다는 안내와 "그 결과로 새로
    받기" 가 떠야 한다.
-7. **속도와 열.** 처리량(묶음 하나에 몇 초)을 적어 둔다. iOS 는 **큰 결과(100 MB 언저리)** 로 한 번
+7. **속도와 열.** 진행 줄의 초당 KB 와 '자세히' 의 숫자(카메라 해상도, 해독 ms, 버림·못 찾음·못
+   읽음)를 적어 둔다. 1분쯤 받은 뒤 다시 봐서 뜨거워지며 느려지는지도 본다. iOS 는 **큰 결과(100 MB 언저리)** 로 한 번
    끝까지 받아 메모리 때문에 앱이 내려가지 않는지 본다 — 워커 셋이 각각 128 MiB 를 든다.
 8. 파일 이름을 고쳐 본다. `a/b: c` 를 넣고 저장하면 입력칸이 `a_b_c.txt` 로 **눈앞에서**
    고쳐져야 한다.

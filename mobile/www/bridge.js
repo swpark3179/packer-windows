@@ -34,16 +34,18 @@ const plugin = (name) => globalThis.Capacitor?.Plugins?.[name] ?? null;
 // ---------------------------------------------------------------- 카메라
 
 /**
- * 카메라에 바라는 것. 화면 코드는 1024×1024 판에 색 타일을 촘촘히 그리므로 해상도가 곧 인식률이다.
- * 720p 로는 판이 화면 높이를 다 채워도 타일 하나에 카메라 픽셀이 둘이 안 된다. 1080p 를 바라고,
- * 못 주는 기기는 줄 수 있는 만큼 준다 (`ideal` 이라 거절되지 않는다).
+ * 카메라에 바라는 것. 화면 코드는 1040×1040 판에 색 타일을 촘촘히 그리므로 해상도가 곧 인식률이다.
+ *
+ * 4K 를 바란다. 네모에 꽉 맞춰도 1080p 에서는 코드가 900px 남짓으로 찍혀, 초점이 조금만 흐리면
+ * 조각의 1/4 만 읽힌다. 4K 면 같은 흐림에서 85% 를 읽는다 (실제 디코더로 쟀다). 못 주는 기기는 줄 수
+ * 있는 만큼 준다 (`ideal` 이라 거절되지 않는다). 큰 그림은 프레임 펌프가 가운데만 떠서 넘긴다.
  */
 export const CAMERA_CONSTRAINTS = Object.freeze({
   audio: false,
   video: {
     facingMode: { ideal: "environment" },
-    width: { ideal: 1920 },
-    height: { ideal: 1080 },
+    width: { ideal: 3840 },
+    height: { ideal: 2160 },
     frameRate: { ideal: 30 },
   },
 });
@@ -71,6 +73,17 @@ export async function cameraPermission() {
   }
 }
 
+/// 초점을 계속 맞추게 한다. 모르는 기기가 많고 대개 이미 그러고 있으므로, 안 되면 그대로 둔다.
+async function focusContinuously(stream) {
+  try {
+    const track = stream.getVideoTracks?.()[0];
+    if (!track?.getCapabilities?.().focusMode?.includes("continuous")) return;
+    await track.applyConstraints({ advanced: [{ focusMode: "continuous" }] });
+  } catch {
+    // 초점은 카메라에 맡긴다.
+  }
+}
+
 /**
  * 카메라를 열어 `<video>` 에 잇는다. 권한을 아직 받지 않았으면 이때 묻는다.
  *
@@ -93,6 +106,7 @@ export async function openCamera(video) {
       throw error;
     }
   }
+  void focusContinuously(stream);
   return stream;
 }
 

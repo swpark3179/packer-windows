@@ -218,4 +218,76 @@ window.e2e = {
     return { ...res, count, statuses, assembled, encodeIds: items.map((it) => it.encodeId) };
   },
 };
+
+/// RGBA 그림을 카메라가 주는 모양(NV12, BT.601 video range)으로.
+function toNv12(z, side) {
+  const out = new Uint8Array((side * side * 3) / 2);
+  for (let i = 0; i < side * side; i += 1) out[i] = 16 + 0.257 * z[i * 4] + 0.504 * z[i * 4 + 1] + 0.098 * z[i * 4 + 2];
+  let p = side * side;
+  for (let y = 0; y < side; y += 2) {
+    for (let x = 0; x < side; x += 2) {
+      let r = 0, g = 0, b = 0;
+      for (const d of [0, 1, side, side + 1]) {
+        const t = (y * side + x + d) * 4;
+        r += z[t]; g += z[t + 1]; b += z[t + 2];
+      }
+      out[p++] = 128 + (-0.148 * r - 0.291 * g + 0.439 * b) / 4;
+      out[p++] = 128 + (0.439 * r - 0.368 * g - 0.071 * b) / 4;
+    }
+  }
+  return out;
+}
+
+/**
+ * 렌즈 흉내. 코드를 모니터의 `screen` px 로 줄여 그리고, 그것을 한 변 `side` px 인 카메라 그림에
+ * 폭의 5/6 로 담아 조금 기울이고 흐리고 잡음을 얹는다. 조각을 몇 퍼센트 건지는지 돌려준다.
+ *
+ * `blur` 는 1080p 카메라 기준의 px 다 — 렌즈의 흐림은 각도로 정해지므로 해상도를 올리면 픽셀로는
+ * 그만큼 커진다. 해상도를 올려 얻는 것이 공짜로 부풀지 않게 한다.
+ */
+window.e2e.lens = async (conditions, { frames = 5, seed = 31 } = {}) => {
+  const sender = await makeSender();
+  await sender.load(bytesOf(400_000, seed), "lens.pkc", 5);
+  const codes = [];
+  for (let i = 0; i < frames; i += 1) codes.push(await sender.step());
+  sender.close();
+  const out = [];
+  for (const { screen, side, blur, format = "NV12" } of conditions) {
+    const worker = new Worker("/mobile/www/cimbar-scan-worker.js");
+    await waitFor(worker, "ready");
+    const r = rng(seed);
+    const noise = () => ((r() & 0xff) + (r() & 0xff) - 255) * 0.118;
+    const code = (side * 5) / 6;
+    let chunks = 0;
+    let ms = 0;
+    let fatal = 0;
+    for (const bitmap of codes) {
+      const monitor = new OffscreenCanvas(screen, screen);
+      monitor.getContext("2d").drawImage(bitmap, 0, 0, screen, screen);
+      const cam = new OffscreenCanvas(side, side);
+      const ctx = cam.getContext("2d", { willReadFrequently: true });
+      ctx.fillStyle = "#333";
+      ctx.fillRect(0, 0, side, side);
+      ctx.imageSmoothingQuality = "high";
+      ctx.filter = `blur(${(blur * side) / 1080}px)`;
+      ctx.translate(side / 2, side / 2);
+      ctx.rotate(0.015);
+      ctx.fillStyle = "#000";
+      ctx.fillRect(-code * 0.54, -code * 0.54, code * 1.08, code * 1.08);
+      ctx.drawImage(monitor, -code / 2, -code / 2, code, code);
+      const { data } = ctx.getImageData(0, 0, side, side);
+      for (let i = 0; i < data.length; i += 1) if (i % 4 !== 3) data[i] += noise();
+      const pixels = format === "NV12" ? toNv12(data, side) : new Uint8Array(data.buffer);
+      const answer = new Promise((resolve) => worker.addEventListener("message", (e) => resolve(e.data), { once: true }));
+      worker.postMessage({ id: 1, pixels, format, width: side, height: side }, [pixels.buffer]);
+      const res = await answer;
+      chunks += res.chunks ? res.chunks.length / 625 : 0;
+      ms += res.ms;
+      if (res.fatal) fatal += 1;
+    }
+    worker.terminate();
+    out.push({ screen, side, format, blur, percent: Math.round((chunks / (frames * 12)) * 100), ms: Math.round(ms / frames), fatal });
+  }
+  return out;
+};
 window.e2eReady = true;

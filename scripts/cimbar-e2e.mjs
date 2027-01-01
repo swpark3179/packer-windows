@@ -6,7 +6,8 @@
 //
 // 저장소 뿌리를 작은 정적 서버로 띄우고 **Tauri 와 같은 CSP** 를 헤더로 붙인다
 // (`src-tauri/tauri.conf.json` 에서 읽는다). 그러니 CSP 가 WASM 이나 워커를 막으면 여기서 깨진다.
-// 브라우저는 Playwright 의 Chromium 이다. 카메라는 쓰지 않는다 — 그린 그림을 그대로 넣는다.
+// 브라우저는 Playwright 의 Chromium 이다. 카메라는 쓰지 않는다 — 그린 그림을 그대로 넣거나, `lens` 에서만
+// 흐림과 잡음을 얹어 넣는다.
 import { createRequire } from "node:module";
 import http from "node:http";
 import fs from "node:fs";
@@ -14,6 +15,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { drive, install } from "./cimbar-e2e/phone-app.js";
+import { installTauri, measureCode } from "./cimbar-e2e/pc-fullscreen.js";
 import { installFakeReceiver, measure } from "./cimbar-e2e/phone-layout.js";
 
 const require = createRequire(import.meta.url);
@@ -65,6 +67,25 @@ const APP_SCENARIOS = [
 const LAYOUT_SCENARIOS = [
   { name: "phone-layout-360x640", viewport: { width: 360, height: 640 }, count: 22 },
   { name: "phone-layout-390x844", viewport: { width: 390, height: 844 }, count: 22 },
+];
+
+/// PC 가 코드를 물리 픽셀로 얼마나 크게 그리는지 (`cimbar-e2e/pc-fullscreen.js`). 1040 이 원본 크기다.
+const PC_SCENARIOS = [
+  { name: "pc-code-1080p", viewport: { width: 1920, height: 1080 }, dpr: 1, px: 1040 },
+  { name: "pc-code-1080p-125", viewport: { width: 1536, height: 864 }, dpr: 1.25, px: 1040 },
+  { name: "pc-code-4k-150", viewport: { width: 2560, height: 1440 }, dpr: 1.5, px: 2080 },
+  { name: "pc-code-1440p", viewport: { width: 2560, height: 1440 }, dpr: 1, px: 1040 },
+  { name: "pc-code-portrait", viewport: { width: 1080, height: 1920 }, dpr: 1, px: 1040 },
+];
+
+/// 조금 흐린 렌즈로 찍었을 때 건지는 조각의 몫(%). 코드 크기와 카메라 해상도가 속도를 정한다는 것을
+/// 붙잡아 둔다. `fatal` 은 프레임이 WASM 힙에 들어가지 않아 워커가 죽은 횟수라 늘 0 이어야 한다.
+const LENS = [
+  { name: "창 안(520px) · 1080p", screen: 520, side: 1080, blur: 1.1, atMost: 50 },
+  { name: "원본 크기 · 1080p", screen: 1040, side: 1080, blur: 0.7, atLeast: 95 },
+  { name: "원본 크기 · 1440p", screen: 1040, side: 1440, blur: 1.1, atLeast: 50 },
+  { name: "원본 크기 · 4K", screen: 1040, side: 2160, blur: 1.1, atLeast: 70 },
+  { name: "RGBA 상한", screen: 1040, side: 1440, blur: 0.7, format: "RGBA", atLeast: 95 },
 ];
 
 const SCENARIOS = [
@@ -170,6 +191,30 @@ async function main() {
       `${ok ? "ok  " : "FAIL"} ${sc.name}: ${res.total} frames, ${res.ms} ms (load ${res.loadMs} ms), resets=${resets}, ` +
         `shown=${JSON.stringify(res.shown)} results=${JSON.stringify(res.results)}`,
     );
+  }
+  if (!only || only === "lens") {
+    const res = await page.evaluate((list) => window.e2e.lens(list), LENS);
+    res.forEach((row, i) => {
+      const { name, atLeast = 0, atMost = 100 } = LENS[i];
+      const ok = row.percent >= atLeast && row.percent <= atMost && row.fatal === 0;
+      if (!ok) failed += 1;
+      console.log(`${ok ? "ok  " : "FAIL"} lens ${name}: ${row.percent}% (${row.format} ${row.side}px, ${row.ms} ms) fatal=${row.fatal}`);
+    });
+  }
+  for (const sc of PC_SCENARIOS) {
+    if (only && sc.name !== only) continue;
+    const pc = await browser.newPage({ viewport: sc.viewport, deviceScaleFactor: sc.dpr });
+    pc.on("pageerror", (e) => errors.push(`[pc] ${e}`));
+    await pc.addInitScript(`(${installTauri.toString()})(${JSON.stringify({ segments: 3 })})`);
+    await pc.goto(`http://127.0.0.1:${port}/src/index.html`);
+    const res = await pc.evaluate(`(${measureCode.toString()})()`);
+    const ok = res.px === sc.px && res.square && res.fullscreen.at(-1) === true && res.problems.length === 0;
+    if (!ok) failed += 1;
+    console.log(`${ok ? "ok  " : "FAIL"} ${sc.name}: ${JSON.stringify(res)}`);
+    if (process.env.CIMBAR_E2E_SHOT) {
+      await pc.screenshot({ path: process.env.CIMBAR_E2E_SHOT.replace(/(\.png)?$/, `-${sc.name}.png`) });
+    }
+    await pc.close();
   }
   for (const sc of APP_SCENARIOS) {
     if (quick && !sc.quick) continue;

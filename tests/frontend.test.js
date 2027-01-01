@@ -1002,12 +1002,12 @@ describe("휴대폰으로 보내기 — 화면 코드", () => {
   });
 
   it("이어 갈 자리는 인코더가 되돌아가는 주기 안으로 접는다", async () => {
-    // 인코더는 필요 블록의 두 배를 낸 뒤 처음으로 돌아간다. 그 너머로 건너뛰면 같은 블록을 다시
+    // 인코더는 필요 블록의 8배를 낸 뒤 처음으로 돌아간다. 그 너머로 건너뛰면 같은 블록을 다시
     // 만드는 데 시간만 쓴다 (건너뛰기는 프레임마다 몇 ms 가 든다).
     const app = await boot({ cimbar_open: async () => cimbarPlan(1, { framesNeeded: 4 }) });
     await openPhone(app);
     await app.click("pack-cimbar-start");
-    await app.frames(8); // 주기 = 2 × (4 − 1) = 6
+    await app.frames(26); // 주기 = 8 × (4 − 1) = 24
     await app.subtab("pack-result-tab", "text");
     await app.subtab("pack-result-tab", "phone");
     await app.click("pack-cimbar-start");
@@ -1053,7 +1053,7 @@ describe("휴대폰으로 보내기 — 화면 코드", () => {
     // 다 받을 때까지 도는 것이 기본이다. 폰은 다 받은 묶음을 건너뛴다.
     const back = app.sender.loads.at(-1);
     assert.equal(back.encodeId, 1);
-    assert.equal(back.skip, 30 % 18, "첫 묶음은 지난번에 멈춘 자리부터 잇는다 (주기 2 × 9 로 접는다)");
+    assert.equal(back.skip, 30, "첫 묶음은 지난번에 멈춘 자리부터 잇는다 (인코더의 주기 8 × 9 안이다)");
     assert.equal(app.text("pack-cimbar-index"), "묶음 1 / 3");
   });
 
@@ -1198,6 +1198,70 @@ describe("휴대폰으로 보내기 — 화면 코드", () => {
     assert.deepEqual(app.fullscreen, [true, false]);
     assert.equal(app.hook("pack-cimbar").dataset.fullscreen, "false");
     assert.equal(app.text("pack-cimbar-fullscreen"), "전체 화면");
+  });
+
+  /// jsdom 은 배치를 셈하지 않는다. 판의 크기를 손으로 정해 준다.
+  function layOut(app, { width, height = width, dpr = 1 }) {
+    const stage = app.hook("pack-cimbar-stage");
+    Object.defineProperty(stage, "clientWidth", { configurable: true, value: width });
+    Object.defineProperty(stage, "clientHeight", { configurable: true, value: height });
+    Object.defineProperty(app.window, "devicePixelRatio", { configurable: true, value: dpr });
+    stage.style.padding = "0px";
+    app.window.dispatchEvent(new app.window.Event("resize"));
+    return () => parseFloat(stage.style.getPropertyValue("--cimbar-code"));
+  }
+
+  it("창 안의 코드가 작으면 시작할 때 전체 화면으로 키우고, 나오면 다시 키우지 않는다", async () => {
+    const app = await boot();
+    await openPhone(app);
+    layOut(app, { width: 520 });
+    await app.click("pack-cimbar-start");
+    assert.deepEqual(app.fullscreen, [true]);
+    assert.equal(app.visible("pack-cimbar-small"), false);
+
+    await app.key(null, "Escape");
+    assert.deepEqual(app.fullscreen, [true, false]);
+    assert.equal(app.visible("pack-cimbar-small"), true, "느린 까닭을 알린다");
+
+    await app.click("pack-cimbar-start"); // 멈추고
+    await app.click("pack-cimbar-start"); // 잇는다
+    assert.deepEqual(app.fullscreen, [true, false], "사람이 나온 것을 뒤집지 않는다");
+  });
+
+  it("배율이 높아 창 안에서도 코드가 충분히 크면 그대로 둔다", async () => {
+    const app = await boot();
+    await openPhone(app);
+    layOut(app, { width: 520, dpr: 2 });
+    await app.click("pack-cimbar-start");
+    assert.deepEqual(app.fullscreen, []);
+    assert.equal(app.visible("pack-cimbar-small"), false);
+  });
+
+  it("코드는 물리 픽셀의 정수배로 그리고, 그러느라 손바닥만 해지면 자리를 다 쓴다", async () => {
+    const app = await boot();
+    await openPhone(app);
+    for (const [width, dpr, px] of [
+      [1064, 1, 1040], // 1080p
+      [848, 1.25, 1040], // 1080p · 125%
+      [1424, 1.5, 2080], // 4K · 150%
+      [1424, 1, 1040], // 1440p — 키우면 오히려 덜 읽힌다
+      [784, 2, 1568], // 고해상도 노트북 · 200% — 원본 크기는 너무 작다
+      [700, 1, 700],
+    ]) {
+      const size = layOut(app, { width: width + 300, height: width, dpr });
+      assert.equal(Math.round(size() * dpr), px, `${width} × ${dpr}`);
+    }
+  });
+
+  it("다시 찾아간 묶음은 너무 많이 건너뛰지 않는다", async () => {
+    // 6 MiB 묶음은 848프레임이면 된다. 인코더의 주기(8배)까지 건너뛰면 준비에만 수십 초가 든다.
+    const app = await boot({ cimbar_open: async () => cimbarPlan(2, { framesNeeded: 849 }) });
+    await openPhone(app);
+    await app.click("pack-cimbar-start");
+    await app.frames(2500);
+    await app.click("pack-cimbar-next");
+    await app.click("pack-cimbar-prev");
+    assert.equal(app.sender.loads.at(-1).skip, 500);
   });
 
   it("전체 화면인 채로 탭을 떠나면 전체 화면도 끝낸다", async () => {

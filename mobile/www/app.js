@@ -20,7 +20,7 @@ import {
   takeContainer,
 } from "./segments.js";
 
-import { FRAME_CHUNKS } from "./cimbar-meta.js";
+import { CHUNK_BYTES, CHUNK_HEADER, FRAME_CHUNKS } from "./cimbar-meta.js";
 import { createCimbarDecoder, scanWorkerCount, startFramePump } from "./cimbar-recv.js";
 
 import {
@@ -97,7 +97,9 @@ const state = {
   /// 진행 막대의 지연 표시 상태. `shownAt` 이 0이면 아직 띄우지 않았다.
   busy: { timer: null, shownAt: 0, done: 0, total: 0, phase: "" },
   /// 받는 동안의 **움직임**을 재는 계기. 자세한 것은 아래 '계기' 절에.
-  meter: { timer: null, last: null, startedAt: 0, freshAt: 0, foundAt: 0, staleAt: 0, track: null, ticks: [], aim: "none" },
+  meter: { timer: null, last: null, lastAt: 0, startedAt: 0, freshAt: 0, foundAt: 0, staleAt: 0, track: null, ticks: [], aim: "none" },
+  /// '자세히' 를 펼쳤는지.
+  diag: false,
 };
 
 /// 화면 코드를 푸는 쪽. 실제로는 `cimbar-recv.js` 의 WASM 워커들이다.
@@ -230,7 +232,8 @@ function nextStep(from) {
 function renderChips(partial) {
   const list = el("scan-list");
   const { count, have } = state.assembly;
-  const asChips = count > 1 && count <= CHIP_LIMIT;
+  // '자세히' 는 칩의 자리를 빌린다. 둘 다 세우면 작은 폰에서 조준 네모를 가린다.
+  const asChips = count > 1 && count <= CHIP_LIMIT && !state.diag;
   show("scan-list", asChips);
   if (!list) return;
   if (!asChips) {
@@ -299,6 +302,8 @@ function render() {
 
   renderChips(partial);
   renderBar(partial, percent);
+  show("scan-diag", state.diag);
+  if (state.diag) setText("scan-diag", diagText());
 }
 
 function renderBar(partial, percent) {
@@ -320,7 +325,10 @@ function renderBar(partial, percent) {
     // 묶음의 크기는 청크 머리말에 적힌 압축 뒤 크기다. 컨테이너는 이미 압축·암호화돼 있어 거의
     // 그대로라 "약" 을 붙여 말한다.
     const which = partial.index === null ? "" : `${partial.index + 1}번 묶음 `;
-    label = `${which}받는 중 ${percent}% · 약 ${formatBytes(partial.size)}`;
+    const speed = speedOf(state.meter.ticks);
+    label =
+      `${which}받는 중 ${percent}% · 약 ${formatBytes(partial.size)}` +
+      (speed > 0 ? ` · 초당 ${formatBytes(speed)}` : "");
   }
   setText("scan-bar-label", label);
 
@@ -344,6 +352,9 @@ const STALL_MS = 3000;
 const RATE_WINDOW_MS = 10_000;
 /// 이만큼은 재 본 뒤에 남은 시간을 말한다.
 const RATE_MIN_SAMPLES = 3;
+
+/// 눈금마다 얼마나 늘었는지 적어 두는 값들 (`decoder.stats()` 의 이름).
+const TICK_KEYS = ["frames", "dropped", "scanned", "found", "hits", "read", "gained", "scanMs"];
 
 /// 조준이 어떤지 가리는 데 돌아보는 눈금 수(초).
 const AIM_TICKS = 3;
@@ -410,6 +421,47 @@ function aimOf(ticks) {
   return sum("read") >= sum("scanned") * FRAME_CHUNKS * AIM_GOOD ? "good" : "weak";
 }
 
+/// 속도를 재는 눈금 수(초). 짧으면 숫자가 널뛴다.
+const SPEED_TICKS = 5;
+
+const sumOf = (ticks, key) => ticks.reduce((n, tick) => n + (tick[key] || 0), 0);
+
+/// 초당 받은 바이트. **처음 보는 블록만** 센다 — 같은 프레임을 두 번 읽은 것은 진행이 아니다.
+function speedOf(ticks) {
+  const recent = ticks.slice(-SPEED_TICKS);
+  const ms = sumOf(recent, "ms");
+  return ms > 0 ? (sumOf(recent, "gained") * (CHUNK_BYTES - CHUNK_HEADER) * 1000) / ms : 0;
+}
+
+/**
+ * '자세히' 의 글. 느릴 때 어디가 막혔는지 가르는 데 쓴다.
+ *
+ *   버림이 많다            폰이 푸는 속도가 모자란다.
+ *   못 찾음이 많다          겨냥이 어긋났거나, 화면이 바뀌는 순간을 찍고 있다.
+ *   찾았는데 조각이 적다     초점이 흐리거나 코드가 작다.
+ */
+function diagText() {
+  const stats = state.recv ?? {};
+  const recent = state.meter.ticks.slice(-SPEED_TICKS);
+  const scanned = sumOf(recent, "scanned");
+  const seen = sumOf(recent, "frames") + sumOf(recent, "dropped");
+  const ms = sumOf(recent, "ms");
+  const percent = (part, whole) => (whole > 0 ? `${Math.round((part / whole) * 100)}%` : "–");
+  const { input } = stats;
+  const camera = input
+    ? `${input.source ? `${input.source.width}×${input.source.height} → ` : ""}${input.width} ${input.format}`
+    : "–";
+  const fps = ms > 0 ? Math.round((seen * 1000) / ms) : 0;
+  const each = scanned > 0 ? `${Math.round(sumOf(recent, "scanMs") / scanned)}ms` : "–";
+  return [
+    `카메라 ${camera} · 초당 ${fps}장`,
+    `해독 ${each} × ${stats.workers ?? "–"} · 버림 ${percent(sumOf(recent, "dropped"), seen)}`,
+    `조각 ${percent(sumOf(recent, "read"), scanned * FRAME_CHUNKS)} 읽음 · ` +
+      `못 읽음 ${percent(sumOf(recent, "found") - sumOf(recent, "hits"), scanned)} · ` +
+      `못 찾음 ${percent(scanned - sumOf(recent, "found"), scanned)}`,
+  ].join("\n");
+}
+
 /// 남은 시간. 정확한 척하지 않는다 — 속도가 초마다 흔들리므로 십 초·분 단위로만 끊는다.
 function etaText(seconds) {
   if (!Number.isFinite(seconds) || seconds <= 0) return "곧";
@@ -431,6 +483,7 @@ function startMeter() {
   const now = Date.now();
   meter.last = state.decoder?.stats() ?? null;
   meter.startedAt = now;
+  meter.lastAt = now;
   meter.freshAt = 0;
   meter.foundAt = 0;
   meter.staleAt = 0;
@@ -466,11 +519,11 @@ function tickMeter() {
   if (stats.fresh > last.fresh) meter.freshAt = now;
   if (stats.found > last.found) meter.foundAt = now;
   if (stats.stale > last.stale) meter.staleAt = now;
-  meter.ticks = [
-    ...meter.ticks.slice(1 - AIM_TICKS),
-    { scanned: stats.scanned - last.scanned, found: stats.found - last.found, read: stats.read - last.read },
-  ];
-  meter.aim = aimOf(meter.ticks);
+  const tick = { ms: now - meter.lastAt };
+  for (const key of TICK_KEYS) tick[key] = (stats[key] || 0) - (last[key] || 0);
+  meter.ticks = [...meter.ticks.slice(1 - SPEED_TICKS), tick];
+  meter.lastAt = now;
+  meter.aim = aimOf(meter.ticks.slice(-AIM_TICKS));
   meter.last = stats;
   state.recv = stats;
 
@@ -1082,6 +1135,11 @@ function wire() {
   });
   on("scan-restart", "click", () => void restartWithForeign());
   on("scan-save", "click", () => void runExport("save"));
+  on("scan-diag-toggle", "click", () => {
+    state.diag = !state.diag;
+    el("scan-diag-toggle")?.setAttribute("aria-expanded", String(state.diag));
+    render();
+  });
   on("scan-share", "click", () => void runExport("share"));
   on("scan-reset", "click", () => void reset());
   on("unpack-toggle", "change", syncUnpack);
